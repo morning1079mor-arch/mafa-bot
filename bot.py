@@ -2,17 +2,23 @@ import asyncio, json, random, os, logging, html
 from aiohttp import web
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
 
 logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s', level=logging.INFO)
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9148164338:AAEmmls6_QBMccHGuxUICgSFISX1fmiwMc4")
+# توکن جدید اینجا گذاشته شد؛ از ENV هم اولویت می‌گیره
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9148164338:AAEBZS7ysGiMnl5v6LtXgeeU5TnQ4Nf7SDs")
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").rstrip("/")
 PORT = int(os.environ.get("PORT", 8080))
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 
 DATA_FILE = "mafia_data.json"
 STATS_FILE = "mafia_stats.json"
+SUPPORT_FILE = "support_data.json"
+
 games, user_game, stats = {}, {}, {}
+tickets, msg_map, user_active_ticket, admin_pending_reply = {}, {}, {}, {}
+next_ticket_id = 1001
 
 NIGHT_TIME, DAY_TIME, VOTE_TIME, RUNOFF_TIME = 90, 90, 90, 45
 
@@ -51,6 +57,167 @@ def bar(rem, total, width=10):
     f = int(round(ratio * width))
     return "🟩" * f + "⬛" * (width - f)
 
+# ================= پشتیبانی ناشناس =================
+def save_support():
+    try:
+        with open(SUPPORT_FILE, "w", encoding="utf-8") as f:
+            json.dump({
+                "admin_id": ADMIN_ID,
+                "next_ticket_id": next_ticket_id,
+                "tickets": tickets,
+                "user_active_ticket": {str(k): v for k, v in user_active_ticket.items()}
+            }, f, ensure_ascii=False)
+    except: pass
+
+def load_support():
+    global ADMIN_ID, next_ticket_id, tickets, user_active_ticket
+    if not os.path.exists(SUPPORT_FILE): return
+    try:
+        with open(SUPPORT_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+            if ADMIN_ID == 0: ADMIN_ID = int(d.get("admin_id", 0))
+            next_ticket_id = int(d.get("next_ticket_id", 1001))
+            tickets = d.get("tickets", {})
+            user_active_ticket = {int(k): v for k, v in d.get("user_active_ticket", {}).items()}
+    except: pass
+
+async def sup_open_for_user(uid, ctx, send_fn):
+    global next_ticket_id
+    if ADMIN_ID == 0:
+        return await send_fn("⚠️ <b>مدیر پشتیبانی هنوز تنظیم نشده!</b>\n<blockquote>مالک ربات اول باید تو چت خصوصی دستور /admin رو بزنه.</blockquote>")
+    if uid == ADMIN_ID:
+        return await send_fn("👑 <b>تو خودت ادمینی داداش!</b>\n<blockquote>وقتی کاربر /support بزنه، پیامش ناشناس میاد برات؛ فقط روی همون پیام ریپلای کن تا جوابش بره.</blockquote>")
+    tid = user_active_ticket.get(uid)
+    if not tid or tid not in tickets or not tickets[tid].get("open", True):
+        tid = str(next_ticket_id)
+        next_ticket_id += 1
+        tickets[tid] = {"uid": uid, "open": True}
+        user_active_ticket[uid] = tid
+        save_support()
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔒 بستن تیکت", callback_data=f"sup:close:{tid}")]])
+    await send_fn(
+        f"📞 <b>پشتیبانی ناشناس — تیکت #{tid}</b>\n"
+        f"<blockquote>🕶️ هویت و آیدی تو کامل مخفیه!\n"
+        f"هر پیامی (متن، عکس، ویس، فایل...) بفرستی مستقیم و ناشناس می‌رسه به مدیریت.</blockquote>",
+        reply_markup=kb
+    )
+
+async def send_sup_to_admin(ctx, tid, uid, msg):
+    if ADMIN_ID == 0:
+        return await safe_send(ctx.bot, uid, "⚠️ مدیر پشتیبانی هنوز /admin نزده.")
+    hdr = await safe_send(ctx.bot, ADMIN_ID,
+        f"🎫 <b>پیام ناشناس — تیکت #{tid}</b>\n"
+        f"<blockquote>👤 فرستنده: <b>کاربر ناشناس</b>\n"
+        f"↩️ برای جواب ناشناس، روی همین پیام ریپلای کن!</blockquote>",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"↩️ پاسخ به تیکت #{tid}", callback_data=f"sup:reply:{tid}")]])
+    )
+    if hdr: msg_map[("admin", hdr.message_id)] = tid
+    try:
+        copied = await ctx.bot.copy_message(chat_id=ADMIN_ID, from_chat_id=uid, message_id=msg.message_id)
+        msg_map[("admin", copied.message_id)] = tid
+    except Exception as e:
+        await safe_send(ctx.bot, ADMIN_ID, f"⚠️ ارسال پیام تیکت #{tid} خطا خورد: {e}")
+    await safe_send(ctx.bot, uid,
+        f"✅ <b>پیامت ناشناس رفت برای پشتیبانی (تیکت #{tid})</b>\n"
+        f"<blockquote>هر وقت جواب داد، همین‌جا می‌بینی؛ می‌تونی ادامه بدی یا ببندی.</blockquote>",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔒 بستن تیکت", callback_data=f"sup:close:{tid}")]])
+    )
+
+async def send_sup_to_user(ctx, tid, admin_chat_id, msg):
+    if tid not in tickets:
+        return await safe_send(ctx.bot, admin_chat_id, f"❌ تیکت #{tid} پیدا نشد.")
+    target_uid = tickets[tid]["uid"]
+    hdr = await safe_send(ctx.bot, target_uid,
+        f"📩 <b>پاسخ پشتیبانی — تیکت #{tid}</b>\n"
+        f"<blockquote>💬 <b>مدیریت:</b>\n↩️ برای ادامه گفتگو، روی همین پیام ریپلای کن یا پیام بفرست!</blockquote>",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔒 بستن تیکت", callback_data=f"sup:close:{tid}")]])
+    )
+    if hdr: msg_map[("user", hdr.message_id)] = tid
+    try:
+        copied = await ctx.bot.copy_message(chat_id=target_uid, from_chat_id=admin_chat_id, message_id=msg.message_id)
+        msg_map[("user", copied.message_id)] = tid
+    except Exception as e:
+        await safe_send(ctx.bot, admin_chat_id, f"⚠️ ارسال جواب به کاربر خطا خورد: {e}")
+        return
+    await safe_send(ctx.bot, admin_chat_id, f"✅ <b>پاسخ ناشناس به تیکت #{tid} رسید به کاربر.</b>")
+
+async def cmd_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"🆔 آیدی عددی تو:\n<code>{update.effective_user.id}</code>", parse_mode=ParseMode.HTML)
+
+async def cmd_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    global ADMIN_ID
+    if update.effective_chat.type != "private":
+        return await update.message.reply_text("فقط تو چت خصوصی.")
+    uid = update.effective_user.id
+    if ADMIN_ID == 0 or ADMIN_ID == uid:
+        ADMIN_ID = uid
+        save_support()
+        await update.message.reply_text(
+            f"👑 <b>تو الان مدیر پشتیبانی ناشناس هستی!</b>\n"
+            f"<blockquote>🆔 آیدی تو: <code>{uid}</code>\nهر کاربری /support بزنه، پیامش ناشناس میاد برات؛ ریپلای کن تا بره.</blockquote>",
+            parse_mode=ParseMode.HTML
+        )
+    else:
+        await update.message.reply_text("❌ مدیر قبلاً تنظیم شده.")
+
+async def cmd_support(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        return await update.message.reply_text("برای پشتیبانی ناشناس بیا چت خصوصی ربات و /support بزن.")
+    uid = update.effective_user.id
+    await sup_open_for_user(uid, ctx, lambda text, **kw: update.message.reply_text(text, parse_mode=ParseMode.HTML, **kw))
+
+async def cmd_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private": return
+    uid = update.effective_user.id
+    if uid != ADMIN_ID:
+        return await update.message.reply_text("❌ فقط مدیر پشتیبانی.")
+    parts = update.message.text.split(maxsplit=2)
+    if len(parts) < 2:
+        return await update.message.reply_text("فرمت: <code>/reply TID متن پیام</code>\nمثلاً: <code>/reply 1001 سلام داداش</code>", parse_mode=ParseMode.HTML)
+    tid = parts[1].lstrip("#")
+    if tid not in tickets:
+        return await update.message.reply_text("❌ تیکت پیدا نشد.")
+    if len(parts) == 3:
+        target_uid = tickets[tid]["uid"]
+        hdr = await safe_send(ctx.bot, target_uid,
+            f"📩 <b>پاسخ پشتیبانی — تیکت #{tid}</b>\n<blockquote>{esc(parts[2])}\n\n↩️ برای ادامه، ریپلای کن یا پیام بفرست.</blockquote>",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔒 بستن تیکت", callback_data=f"sup:close:{tid}")]])
+        )
+        if hdr: msg_map[("user", hdr.message_id)] = tid
+        await update.message.reply_text(f"✅ پاسخ متنی ناشناس به تیکت #{tid} رفت.")
+    else:
+        admin_pending_reply[uid] = tid
+        await update.message.reply_text(f"✍️ حالا پاسخ خودت به تیکت #{tid} رو بفرست (متن/عکس/ویس/فایل):")
+
+async def handle_dm(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private": return
+    uid = update.effective_user.id
+    msg = update.message
+    if not msg: return
+
+    # ۱) ادمین داره جواب می‌ده (ریپلای یا دکمه)
+    if uid == ADMIN_ID and ADMIN_ID != 0:
+        if msg.reply_to_message:
+            tid = msg_map.get(("admin", msg.reply_to_message.message_id))
+            if tid:
+                return await send_sup_to_user(ctx, tid, uid, msg)
+        pending_tid = admin_pending_reply.pop(uid, None)
+        if pending_tid:
+            return await send_sup_to_user(ctx, pending_tid, uid, msg)
+
+    # ۲) کاربر داره به پشتیبانی پیام/جواب می‌ده
+    tid = None
+    if msg.reply_to_message:
+        tid = msg_map.get(("user", msg.reply_to_message.message_id))
+    if not tid:
+        tid = user_active_ticket.get(uid)
+    if tid and tid in tickets and tickets[tid].get("open", True):
+        return await send_sup_to_admin(ctx, tid, uid, msg)
+
+    if uid != ADMIN_ID:
+        await msg.reply_text("🕶️ برای بازی /start یا /offline | 📞 پشتیبانی ناشناس: /support")
+
+# ================= کلاس بازی مافیا =================
 class Game:
     def __init__(self, chat_id, host_id):
         self.chat_id, self.host_id = chat_id, host_id
@@ -186,19 +353,30 @@ async def run_live_timer(ctx, g, target_chat, seconds, header, on_finish):
     except asyncio.CancelledError: pass
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📞 پشتیبانی ناشناس", callback_data="sup:open")],
+        [InlineKeyboardButton("🎮 بازی آفلاین با ربات", callback_data="off:start:6")],
+        [InlineKeyboardButton("📜 نقش‌ها", callback_data="info:rules"), InlineKeyboardButton("📊 آمار", callback_data="info:stats")]
+    ])
     await update.message.reply_text(
         "🕶️ <b>به دنیای مافیای سیاه خوش اومدی</b> 🕶️\n"
         "<blockquote>🔴 مافیا vs 🔵 شهر vs 🃏 دلقک\nهم گروهی، هم آفلاین با ربات!</blockquote>\n"
         "⚔️ /newgame لابی | /join پیوستن | /startgame شروع\n"
         "🗳️ /vote رأی‌گیری | /offline بازی با ربات\n"
-        "📜 /rules | 📊 /stats | /top", parse_mode=ParseMode.HTML)
+        "📞 /support پشتیبانی ناشناس | 👑 /admin تنظیم مدیر",
+        parse_mode=ParseMode.HTML, reply_markup=kb
+    )
 
 async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "📖 <b>راهنما</b>\n<blockquote>۱. گروه: /newgame → /join → /startgame\n"
-        "۲. اگه کمتر از ۶ نفر باشن، ربات‌ها اضافه می‌شن.\n"
-        "۳. شب: اکشن در چت خصوصی + تایمر زنده.\n"
-        "۴. روز: بحث و /vote\n۵. آفلاین: /offline</blockquote>", parse_mode=ParseMode.HTML)
+        "۲. کمتر از ۶ نفر باشه ربات اضافه می‌شه.\n"
+        "۳. شب: اکشن تو چت خصوصی + تایمر زنده.\n"
+        "۴. روز: بحث و /vote\n"
+        "۵. آفلاین: /offline\n"
+        "۶. پشتیبانی ناشناس: /support (نه آیدی تو معلوم می‌شه نه مدیر)</blockquote>",
+        parse_mode=ParseMode.HTML
+    )
 
 async def cmd_rules(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     parts = ["📜 <b>نقش‌ها</b>"] + [f"<blockquote>{e} <b>{esc(r)}</b>: {esc(d)}</blockquote>" for r,(t,e,d) in ROLES.items()]
@@ -514,6 +692,26 @@ async def cmd_offline(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query; await q.answer()
     data, uid, chat_id = q.data, update.effective_user.id, update.effective_chat.id
+
+    # پشتیبانی
+    if data == "sup:open":
+        return await sup_open_for_user(uid, ctx, lambda text, **kw: q.message.reply_text(text, parse_mode=ParseMode.HTML, **kw))
+    if data.startswith("sup:close:"):
+        tid = data.split(":")[2]
+        user_active_ticket.pop(uid, None)
+        if tid in tickets: tickets[tid]["open"] = False
+        save_support()
+        return await q.edit_message_text(f"🔒 تیکت #{tid} بسته شد. برای پشتیبانی دوباره /support بزن.")
+    if data.startswith("sup:reply:"):
+        if uid != ADMIN_ID: return await q.answer("فقط مدیر!", show_alert=True)
+        tid = data.split(":")[2]
+        admin_pending_reply[uid] = tid
+        return await q.message.reply_text(f"✍️ <b>پاسخ به تیکت #{tid}</b>\n<blockquote>حالا جوابت رو بفرست (متن/عکس/ویس/فایل) تا ناشناس بره:</blockquote>", parse_mode=ParseMode.HTML)
+    if data == "info:rules":
+        return await cmd_rules(update, ctx)
+    if data == "info:stats":
+        return await cmd_stats(update, ctx)
+
     if data == "cancel": return await safe_edit(ctx.bot, chat_id, q.message.message_id, "❌ لغو شد.")
     if data.startswith("off:start:"):
         await q.message.delete(); return await start_offline_game(update, ctx, int(data.split(":")[2]))
@@ -621,7 +819,7 @@ async def health_handler(request):
 
 async def main_webhook():
     global application
-    load_data(); load_stats()
+    load_data(); load_stats(); load_support()
     application = Application.builder().token(BOT_TOKEN).build()
     application.add_handler(CommandHandler("start", cmd_start))
     application.add_handler(CommandHandler("help", cmd_help))
@@ -635,7 +833,12 @@ async def main_webhook():
     application.add_handler(CommandHandler("offline", cmd_offline))
     application.add_handler(CommandHandler("stats", cmd_stats))
     application.add_handler(CommandHandler("top", cmd_top))
+    application.add_handler(CommandHandler("support", cmd_support))
+    application.add_handler(CommandHandler("admin", cmd_admin))
+    application.add_handler(CommandHandler("reply", cmd_reply))
+    application.add_handler(CommandHandler("id", cmd_id))
     application.add_handler(CallbackQueryHandler(on_callback))
+    application.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_dm), group=1)
 
     await application.initialize()
     await application.start()
