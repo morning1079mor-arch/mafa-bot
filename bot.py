@@ -1309,7 +1309,6 @@ async def main_webhook():
     global application
     load_all()
     application = Application.builder().token(BOT_TOKEN).build()
-    # دستورات
     for name, fn in [("start", cmd_start), ("guide", cmd_guide), ("help", cmd_guide),
                      ("rules", cmd_rules), ("id", cmd_id), ("admin", cmd_admin),
                      ("adminpanel", cmd_adminpanel), ("users", cmd_users),
