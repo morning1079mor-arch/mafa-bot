@@ -31,7 +31,7 @@ from telegram.ext import (
 # ------------------------------ CONFIG ---------------------------------
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9148164338:AAEBZS7ysGiMnl5v6LtXgeeU5TnQ4Nf7SDs").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "9148164338"))
+ADMIN_ID = int(os.getenv("ADMIN_ID", "8356098018"))
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "@Bnmmor")
 REQUIRED_CHANNEL = os.getenv("REQUIRED_CHANNEL", "").strip()  # مثال: @YourChannel
 SUPPORT_GROUP_ID = int(os.getenv("SUPPORT_GROUP_ID", "0") or 0)
