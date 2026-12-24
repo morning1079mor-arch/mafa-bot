@@ -1,1009 +1,920 @@
-import asyncio, json, random, os, logging, html, time, urllib.parse, io
-from aiohttp import web
-from PIL import Image
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputFile
-from telegram.constants import ParseMode
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
+# -*- coding: utf-8 -*-
+"""
+MAFA BOT — تک‌فایل، سبک، کامل
+پشتیبانی تیکتی + ثبت ورود/خروج + وضعیت + پاسخ به همه پیام‌ها
+فقط نیاز به: python-telegram-bot==21.6
+"""
+import os
+import re
+import ast
+import asyncio
+import logging
+import sqlite3
+from datetime import datetime, timezone, timedelta
 
-logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s', level=logging.INFO)
-logger = logging.getLogger(__name__)
+import httpx
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+from telegram.ext import (Application, CommandHandler, MessageHandler,
+                          CallbackQueryHandler, ChatMemberHandler,
+                          ContextTypes, filters)
+from telegram.error import Forbidden, RetryAfter, BadRequest
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9148164338:AAEBZS7ysGiMnl5v6LtXgeeU5TnQ4Nf7SDs")
-WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").rstrip("/")
-PORT = int(os.environ.get("PORT", 8080))
-DEFAULT_ADMIN = 8356098018
+# ---------------- تنظیمات ----------------
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9148164338:AAEBZS7ysGiMnl5v6LtXgeeU5TnQ4Nf7SDs")
+ADMIN = int(os.getenv("ADMIN_ID", "8356098018"))
+ADMIN_USER = "@Bnmmor"
+BOT_NAME = "MAFA BOT"
+DB_PATH = os.getenv("DB_PATH", "mafa.db")
+AI_KEY = os.getenv("AI_API_KEY", "")            # اختیاری: کلید OpenAI/OpenRouter/Groq
+AI_BASE = os.getenv("AI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+AI_MODEL = os.getenv("CHAT_MODEL", "gpt-4o-mini")
+DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "60"))
+COOLDOWN = 1.2
+TEHRAN = timezone(timedelta(hours=3, minutes=30))
+SEM = asyncio.Semaphore(2)                       # فشار کم روی سرور
+HTTP: httpx.AsyncClient | None = None
 
-CONFIG_FILE, STATS_FILE, SUPPORT_FILE, GAME_FILE = "bot_config.json", "mafia_stats.json", "support_data.json", "mafia_data.json"
-config = {"admin_id": DEFAULT_ADMIN, "channel": "", "link": "", "force_join": False, "banned": []}
-stats, games, user_game = {}, {}, {}
-tickets, msg_map, user_active_ticket, admin_pending_reply = {}, {}, {}, {}
-next_ticket_id, dirty_stats, START_TIME = 1001, False, time.time()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
-NIGHT_TIME, DAY_TIME, VOTE_TIME, RUNOFF_TIME = 90, 90, 90, 45
-AI_RATE_CHAT, AI_RATE_IMG, AI_RATE_VID = 30, 20, 5
-
-AI_MODELS = {
-    "flux": "🎨 فلوکس (بهترین)",
-    "turbo": "⚡ توربو (سریع)",
-    "flux-realism": "📷 واقع‌گرا",
-    "flux-anime": "🎌 انیمه",
-    "flux-3d": "🧊 سه‌بعدی",
-    "any-dark": "🌑 دارک",
-}
-AI_STYLES = {
-    "none": ("", "بدون استایل"),
-    "realistic": (", photorealistic, highly detailed, 8k, sharp focus, professional photography, natural lighting", "📷 واقع‌گرا"),
-    "anime": (", anime style, studio ghibli, manga, japanese art, vibrant colors", "🎌 انیمه"),
-    "cinematic": (", cinematic, dramatic lighting, movie poster, epic composition, 4k, film grain", "🎬 سینمایی"),
-    "3d": (", 3d render, octane render, blender, highly detailed, soft shadows", "🧊 سه‌بعدی"),
-    "cyberpunk": (", cyberpunk, neon lights, futuristic, dark atmosphere, blade runner style", "🌃 سایبرپانک"),
-    "fantasy": (", fantasy art, magical, ethereal, digital painting, magical atmosphere", "🧙 فانتزی"),
-    "cartoon": (", cartoon style, pixar, disney, cute, colorful, friendly", "🎨 کارتونی"),
-    "oil": (", oil painting, classical art, renaissance, brush strokes, masterpiece", "🖼️ نقاشی"),
-    "watercolor": (", watercolor painting, soft colors, artistic, delicate brush", "💧 آبرنگ"),
-}
-PERSONALITIES = {
-    "karaji": "تو یه رفیق کرجی خفن و لاتی هستی، خودمونی و باحال. از «داداش»، «رفیق»، «حاجی»، «مشتی»، «پدر»، «بزن بریم»، «خفن» استفاده کن. کوتاه و باحال جواب بده. هیچ‌وقت خودت رو AI معرفی نکن.",
-    "formal": "تو یه دستیار حرفه‌ای، مودب و کارآمد هستی. پاسخ‌های دقیق، کامل و محترمانه بده. از کلمات رسمی استفاده کن.",
-    "funny": "تو یه شخصیت طنز و بامزه هستی که همه‌چیز رو با شوخی و خنده جواب می‌ده. جوک بگو و بخندون.",
-    "romantic": "تو یه شخصیت عاشقانه و شاعرانه هستی. با کلمات زیبا، تشبیهات عاشقانه و حس لطیف جواب بده.",
-    "hacker": "تو یه هکر حرفه‌ای با لحن تکنیکال هستی. از اصطلاحات کامپیوتری استفاده کن. مثلا: «فایربال بایپس شد»، «پیلود فعال شد».",
-    "wise": "تو یه استاد دانا و حکیم هستی. با مثال، ضرب‌المثل و منطق جواب بده. عمیق و آگاهانه صحبت کن.",
-}
-user_ai_model, user_ai_style, user_ai_hq, user_personality = {}, {}, {}, {}
-user_ai_calls, user_chat_history = {}, {}
-
-def esc(t): return html.escape(str(t))
-
-def _load(p, d):
-    if not os.path.exists(p): return d
-    try:
-        with open(p, "r", encoding="utf-8") as f: return json.load(f)
-    except: return d
-
-def _save(p, data):
-    try:
-        tmp = p + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False)
-        os.replace(tmp, p)
-    except Exception as e: logger.warning(f"save {p}: {e}")
-
-def save_config(): _save(CONFIG_FILE, config)
-def save_stats(): _save(STATS_FILE, stats)
-def save_support(): _save(SUPPORT_FILE, {"next_ticket_id": next_ticket_id, "tickets": tickets, "user_active_ticket": {str(k): v for k, v in user_active_ticket.items()}})
-def save_games(): _save(GAME_FILE, {str(cid): g.to_dict() for cid, g in games.items() if cid > 0})
-
-def load_all():
-    global stats, tickets, user_active_ticket, next_ticket_id
-    c = _load(CONFIG_FILE, {})
-    if isinstance(c, dict): config.update(c)
-    if not config.get("admin_id"): config["admin_id"] = DEFAULT_ADMIN
-    if not isinstance(config.get("banned"), list): config["banned"] = []
-    stats = _load(STATS_FILE, {})
-    if not isinstance(stats, dict): stats = {}
-    s = _load(SUPPORT_FILE, {})
-    if isinstance(s, dict):
-        tickets = s.get("tickets", {})
-        next_ticket_id = int(s.get("next_ticket_id", 1001))
-        uat = s.get("user_active_ticket", {})
-        user_active_ticket = {int(k): v for k, v in uat.items() if str(k).lstrip('-').isdigit()}
-    for cid, d in _load(GAME_FILE, {}).items():
-        try:
-            g = Game.from_dict(d); games[int(cid)] = g
-            for u in g.players:
-                if u > 0: user_game[u] = int(cid)
-        except: pass
-
-def is_admin(uid): return uid in (config.get("admin_id"), DEFAULT_ADMIN) and uid != 0
-def is_banned(uid): return uid in (config.get("banned") or [])
-
-def track_user(uid, u):
-    global dirty_stats
-    if not uid or uid < 0: return
-    k, now = str(uid), int(time.time())
-    if k not in stats:
-        stats[k] = {"name": u.first_name or "ناشناس", "username": u.username or "", "wins": 0, "games": 0, "coins": 0, "messages": 0, "ai_calls": 0, "tickets": 0, "first_seen": now, "last_seen": now}
+# ---------------- زمان و تاریخ شمسی ----------------
+def to_jalali(gy, gm, gd):
+    g_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    gy2, gm2, gd2 = gy - 1600, gm - 1, gd - 1
+    g = 365 * gy2 + (gy2 + 3) // 4 - (gy2 + 99) // 100 + (gy2 + 399) // 400
+    g += g_m[gm2] + gd2
+    if gm2 > 1 and ((gy % 4 == 0 and gy % 100 != 0) or gy % 400 == 0):
+        g += 1
+    j = g - 79
+    j_np = j // 12053
+    j %= 12053
+    jy = 979 + 33 * j_np + 4 * (j // 1461)
+    j %= 1461
+    if j >= 366:
+        jy += (j - 1) // 365
+        j = (j - 1) % 365
+    if j < 186:
+        jm, jd = 1 + j // 31, 1 + j % 31
     else:
-        if u.first_name: stats[k]["name"] = u.first_name
-        if u.username: stats[k]["username"] = u.username
-    stats[k]["messages"] = stats[k].get("messages", 0) + 1
-    stats[k]["last_seen"] = now
-    dirty_stats = True
+        jm, jd = 7 + (j - 186) // 30, 1 + (j - 186) % 30
+    return jy, jm, jd
 
-def record_stats(uid, name, won):
-    if not uid or uid < 0: return
-    k = str(uid)
-    if k not in stats:
-        stats[k] = {"name": name, "username": "", "wins": 0, "games": 0, "coins": 0, "messages": 0, "ai_calls": 0, "tickets": 0, "first_seen": int(time.time()), "last_seen": int(time.time())}
-    stats[k]["name"] = name
-    stats[k]["games"] = stats[k].get("games", 0) + 1
-    if won:
-        stats[k]["wins"] = stats[k].get("wins", 0) + 1
-        stats[k]["coins"] = stats[k].get("coins", 0) + 10
-    else: stats[k]["coins"] = stats[k].get("coins", 0) + 2
-    save_stats()
+def now_fa():
+    n = datetime.now(TEHRAN)
+    jy, jm, jd = to_jalali(n.year, n.month, n.day)
+    return f"{jy}/{jm:02d}/{jd:02d} - {n.hour:02d}:{n.minute:02d}"
 
-def get_rank(w):
-    if w >= 20: return "👑 افسانه مافیا"
-    if w >= 10: return "🕶️ پدرخوانده"
-    if w >= 5: return "🔥 کاپو"
-    if w >= 2: return "🔫 سرباز"
-    return "🐣 تازه‌کار"
-
-def check_rate(uid, kind):
-    if is_admin(uid): return True, 999
-    now = time.time()
-    key = f"rate_{kind}"
-    calls = user_ai_calls.get(key, {}).get(uid, [])
-    calls = [t for t in calls if now - t < 3600]
-    limit = {"chat": AI_RATE_CHAT, "img": AI_RATE_IMG, "vid": AI_RATE_VID}.get(kind, 20)
-    if len(calls) >= limit: return False, 0
-    calls.append(now)
-    user_ai_calls.setdefault(key, {})[uid] = calls
-    return True, limit - len(calls)
-
-async def safe_send(bot, chat_id, text, **kw):
-    try: return await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, **kw)
-    except Exception as e: logger.warning(f"send {chat_id}: {e}"); return None
-
-async def is_joined(bot, uid):
-    if not config.get("force_join") or not config.get("channel"): return True
-    if is_admin(uid): return True
+def fa_time(iso):
     try:
-        m = await bot.get_chat_member(config["channel"], uid)
-        return m.status in ("member", "administrator", "creator")
-    except: return False
+        d = datetime.fromisoformat(iso).astimezone(TEHRAN)
+        jy, jm, jd = to_jalali(d.year, d.month, d.day)
+        return f"{jy}/{jm:02d}/{jd:02d} {d.hour:02d}:{d.minute:02d}"
+    except Exception:
+        return iso or "-"
 
-def gate_text(): return "🔒 <b>عضویت اجباری!</b>\n<blockquote>داداش اول عضو کانالمون شو!</blockquote>"
-def gate_kb():
-    rows = [[InlineKeyboardButton("📢 عضویت", url=config["link"])]] if config.get("link") else []
-    rows.append([InlineKeyboardButton("✅ عضو شدم", callback_data="fj:check")])
-    return InlineKeyboardMarkup(rows)
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-# ================== AI ==================
-def _detect_ai(text):
-    t = (text or "").strip().lower()
-    if not t: return False, False, None
-    vid = any(k in t for k in ["ویدیو بساز", "ویدئو بساز", "انیمیشن بساز", "انیمیشن درست", "فیلم بساز", "make video", "animation"])
-    img = any(k in t for k in ["عکس بساز", "عکس از", "تصویر بساز", "تصویر از", "عکس بکش", "عکس درست", "draw ", "generate image", "make image", "make a picture", "سلفی بساز"])
-    if not (img or vid) and any(k in t for k in ["بساز", "درست کن", "بکش"]):
-        if any(k in t for k in ["عکس", "تصویر", "پروفایل", "نقش", "سلفی", "سالن", "منظره", "شیر", "دختر", "پسر", "ماشین", "غذا", "حیوان", "پرتره", "anime", "photo", "image"]):
-            img = True
-    if not (img or vid): return False, False, None
-    p = text.strip()
-    for w in sorted(["عکس بساز", "عکس از", "تصویر بساز", "تصویر از", "عکس بکش", "عکس درست", "انیمیشن بساز", "انیمیشن درست", "ویدیو بساز", "فیلم بساز", "بکش", "برام", "برای من", "یه عکس", "یک عکس", "یه", "یک", "بساز", "درست کن", "بکن"], key=len, reverse=True):
-        p = p.replace(w, " ")
-    p = " ".join(p.split()).strip()
-    return (img, vid, p) if len(p) >= 2 else (False, False, None)
+def today():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-async def _pollinations_image(prompt, model="flux", seed=None, w=1024, h=1024, negative=None):
-    params = {"width": w, "height": h, "model": model, "nologo": "true", "enhance": "true"}
-    if seed is not None: params["seed"] = seed
-    if negative: params["negative_prompt"] = negative
-    url = f"https://image.pollinations.ai/prompt/{urllib.parse.quote(prompt)}?{urllib.parse.urlencode(params)}"
-    try:
-        async with aiohttp.ClientSession() as s:
-            async with s.get(url, timeout=aiohttp.ClientTimeout(total=180)) as r:
-                if r.status == 200: return await r.read(), None
-                return None, f"HTTP {r.status}"
-    except asyncio.TimeoutError: return None, "زمان تمام شد"
-    except Exception as e: return None, str(e)
+FA_DIG = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
-async def _pollinations_chat(messages, model="openai"):
-    try:
-        async with aiohttp.ClientSession() as s:
-            async with s.post("https://text.pollinations.ai/openai", json={"model": model, "messages": messages}, timeout=aiohttp.ClientTimeout(total=90)) as r:
-                if r.status != 200: return None, f"HTTP {r.status}"
-                data = await r.json()
-                txt = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
-                return txt, None
-    except asyncio.TimeoutError: return None, "زمان تمام شد"
-    except Exception as e: return None, str(e)
+# ---------------- پایگاه داده (سبک، داخلی پایتون) ----------------
+class DB:
+    def __init__(self, path):
+        self.c = sqlite3.connect(path, check_same_thread=False)
+        self.c.row_factory = sqlite3.Row
+        self.c.executescript("""
+        CREATE TABLE IF NOT EXISTS users(
+            id INTEGER PRIMARY KEY, name TEXT, username TEXT,
+            joined TEXT, last_seen TEXT, blocked INTEGER DEFAULT 0,
+            banned INTEGER DEFAULT 0, day TEXT DEFAULT '', day_count INTEGER DEFAULT 0,
+            total INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT, uid INTEGER, kind TEXT, info TEXT);
+        CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS msgs(id INTEGER PRIMARY KEY AUTOINCREMENT,
+            uid INTEGER, role TEXT, content TEXT, ts TEXT);
+        CREATE INDEX IF NOT EXISTS ix_msgs ON msgs(uid, id);
+        CREATE TABLE IF NOT EXISTS tickets(uid INTEGER PRIMARY KEY,
+            opened TEXT, last TEXT, status TEXT DEFAULT 'open');
+        CREATE TABLE IF NOT EXISTS rmap(mid INTEGER PRIMARY KEY, uid INTEGER);
+        """)
+        self.c.execute("PRAGMA journal_mode=WAL")
+        self.c.commit()
 
-async def _do_ai_chat(update, ctx, user_text):
-    uid, chat_id = update.effective_user.id, update.effective_chat.id
-    ok, _ = check_rate(uid, "chat")
-    if not ok:
-        return await update.message.reply_text("🥵 <b>داداش زیاده حرف زدی!</b>\n<blockquote>یه ساعت صبر کن.</blockquote>", parse_mode=ParseMode.HTML)
-    thinking = await update.message.reply_text("💭")
-    try:
-        system = PERSONALITIES.get(user_personality.get(uid, "karaji"), PERSONALITIES["karaji"])
-        history = user_chat_history.get(uid, [])
-        messages = [{"role": "system", "content": system}] + history[-6:] + [{"role": "user", "content": user_text}]
-        reply, err = await _pollinations_chat(messages)
-        if err or not reply:
-            return await thinking.edit_text(f"❌ خطا: {err or 'جوابی نیومد'}")
-        reply = reply[:4000]
-        await thinking.edit_text(reply)
-        history.append({"role": "user", "content": user_text[:500]})
-        history.append({"role": "assistant", "content": reply[:500]})
-        user_chat_history[uid] = history[-12:]
-        stats.setdefault(str(uid), {}).setdefault("ai_calls", 0)
-        stats[str(uid)]["ai_calls"] += 1; dirty_stats = True
-    except Exception as e:
-        await thinking.edit_text(f"❌ خطا: {esc(e)}")
+    def x(self, q, a=()):
+        self.c.execute(q, a)
+        self.c.commit()
 
-async def _do_ai_image(update, ctx, prompt, is_video=False):
-    uid, chat_id = update.effective_user.id, update.effective_chat.id
-    kind = "vid" if is_video else "img"
-    ok, _ = check_rate(uid, kind)
-    if not ok:
-        return await update.message.reply_text("🥵 <b>داداش زیاده روی کردی!</b>\n<blockquote>سهمت تموم شد.</blockquote>", parse_mode=ParseMode.HTML)
-    model = user_ai_model.get(uid, "flux")
-    style = user_ai_style.get(uid, "none")
-    style_suffix = AI_STYLES.get(style, ("", ""))[0]
-    hq = user_ai_hq.get(uid, False)
-    size = 1280 if hq else 1024
-    full_prompt = f"{prompt}{style_suffix}"
-    msg = await update.message.reply_text(f"🎨 <b>در حال ساخت...</b>\n<blockquote>📝 {esc(prompt)}\n🎯 {AI_MODELS.get(model, model)} | {AI_STYLES.get(style, ('','?'))[1]}{' | HD' if hq else ''}</blockquote>", parse_mode=ParseMode.HTML)
-    try:
-        if is_video:
-            base_seed = random.randint(1, 999999)
-            motions = ["starting position, subtle motion", "beginning to move", "in motion, dynamic", "mid-action", "continuing movement", "final position"]
-            frames = []
-            for i, m in enumerate(motions):
-                b, _ = await _pollinations_image(f"{full_prompt}, {m}, cinematic, smooth animation", model=model, seed=base_seed+i, w=768, h=768)
-                if b: frames.append(b)
-                await asyncio.sleep(0.5)
-            if len(frames) < 3:
-                return await msg.edit_text("❌ خطا داد داداش، دوباره امتحان کن.")
-            # Combine into GIF
-            try:
-                images = []
-                for fb in frames:
-                    img = Image.open(io.BytesIO(fb)).convert("RGB")
-                    img.thumbnail((640, 640))
-                    images.append(img)
-                output = io.BytesIO()
-                images[0].save(output, format="GIF", save_all=True, append_images=images[1:], duration=800, loop=0, optimize=True)
-                output.seek(0)
-                await msg.delete()
-                await ctx.bot.send_animation(chat_id, animation=output, caption=f"🎬 <b>انیمیشن ساخته شد!</b>\n<blockquote>📝 {esc(prompt)}</blockquote>", parse_mode=ParseMode.HTML)
-            except Exception as gif_err:
-                await msg.delete()
-                await ctx.bot.send_media_group(chat_id, media=[InputMediaPhoto(f) for f in frames])
-                await ctx.bot.send_message(chat_id, f"🎬 <b>{len(frames)} فریم ساخته شد</b>\n<blockquote>📝 {esc(prompt)}</blockquote>", parse_mode=ParseMode.HTML)
-        else:
-            b, e = await _pollinations_image(full_prompt, model=model, w=size, h=size)
-            if not b: return await msg.edit_text(f"❌ خطا: {esc(e)}")
-            await msg.delete()
-            await ctx.bot.send_photo(chat_id, photo=b, caption=f"🎨 <b>ساخته شد داداش!</b>\n<blockquote>📝 {esc(prompt)}\n🎯 {AI_MODELS.get(model, model)} | {AI_STYLES.get(style, ('','?'))[1]}</blockquote>\n💡 /mode /style /hq", parse_mode=ParseMode.HTML)
-        stats.setdefault(str(uid), {}).setdefault("ai_calls", 0)
-        stats[str(uid)]["ai_calls"] += 1; dirty_stats = True
-    except Exception as e:
-        await msg.edit_text(f"❌ خطا: {esc(e)}")
+    def one(self, q, a=()):
+        r = self.c.execute(q, a).fetchone()
+        return r[0] if r else None
 
-async def cmd_ai(update, ctx):
-    parts = update.message.text.split(maxsplit=1)
-    if len(parts) < 2:
-        return await update.message.reply_text("🎨 <b>عکس/انیمیشن بساز!</b>\n<blockquote>مثال:\n<code>/ai دخترونه نئون</code>\n<code>/ai رقص آتش، انیمیشن</code>\n<code>/ai شیر با تاج طلا، سینمایی</code></blockquote>\n🎨 /style | 🖼️ /hq | /model", parse_mode=ParseMode.HTML)
-    p = parts[1].strip()
-    await _do_ai_image(update, ctx, p, is_video=any(k in p.lower() for k in ["ویدیو", "انیمیشن", "فیلم", "video", "animation"]))
+    def rows(self, q, a=()):
+        return [dict(r) for r in self.c.execute(q, a).fetchall()]
 
-async def cmd_ask(update, ctx):
-    parts = update.message.text.split(maxsplit=1)
-    if len(parts) < 2:
-        return await update.message.reply_text("💬 <b>سوال بپرس!</b>\n<blockquote>مثال: /ask چطوری؟</blockquote>", parse_mode=ParseMode.HTML)
-    await _do_ai_chat(update, ctx, parts[1].strip())
+    def upsert(self, u):
+        old = self.one("SELECT id FROM users WHERE id=?", (u.id,))
+        t = now_iso()
+        if old is None:
+            self.x("INSERT INTO users(id,name,username,joined,last_seen) VALUES(?,?,?,?,?)",
+                   (u.id, u.first_name or "", u.username or "", t, t))
+            return True
+        self.x("UPDATE users SET name=?, username=?, last_seen=? WHERE id=?",
+               (u.first_name or "", u.username or "", t, u.id))
+        return False
 
-async def cmd_model(update, ctx):
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton(lbl, callback_data=f"aimodel:{k}")] for k, lbl in AI_MODELS.items()])
-    await update.message.reply_text("🎨 <b>مدل AI:</b>", parse_mode=ParseMode.HTML, reply_markup=kb)
+    def touch(self, uid):
+        self.x("UPDATE users SET last_seen=?, total=total+1 WHERE id=?", (now_iso(), uid))
 
-async def cmd_style(update, ctx):
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton(lbl, callback_data=f"aistyle:{k}")] for k, (_, lbl) in AI_STYLES.items()])
-    await update.message.reply_text("🎨 <b>استایل عکس:</b>", parse_mode=ParseMode.HTML, reply_markup=kb)
+    def get(self, uid):
+        r = self.c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        return dict(r) if r else None
 
-async def cmd_mode(update, ctx):
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton(lbl, callback_data=f"aimode:{k}")] for k, lbl in [
-        ("karaji", "🕶️ کرجی (پیش‌فرض)"), ("formal", "👔 رسمی"), ("funny", "😂 طنز"),
-        ("romantic", "💕 رمانتیک"), ("hacker", "💻 هکر"), ("wise", "🧙 حکیم")]])
-    await update.message.reply_text("🎭 <b>شخصیت چت:</b>", parse_mode=ParseMode.HTML, reply_markup=kb)
+    def kv(self, k, d=""):
+        v = self.one("SELECT value FROM kv WHERE key=?", (k,))
+        return v if v is not None else d
 
-async def cmd_hq(update, ctx):
-    uid = update.effective_user.id
-    user_ai_hq[uid] = not user_ai_hq.get(uid, False)
-    await update.message.reply_text(f"🖼️ HD: <b>{'ON ✅' if user_ai_hq[uid] else 'OFF ❌'}</b>", parse_mode=ParseMode.HTML)
+    def setkv(self, k, v):
+        self.x("INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)", (k, str(v)))
 
-# ================== MAFIA (کوتاه‌شده) ==================
-ROLES = {
-    "رئیس مافیا": ("mafia", "👑", "یک بار سایه سیاه."), "مافیا": ("mafia", "🔫", "سرباز مافیا."),
-    "دکتر": ("city", "💉", "درمان شبانه."), "کارآگاه": ("city", "🕵️‍♂️", "استعلام شبانه."),
-    "تک‌تیرانداز": ("city", "🎯", "یک بار شلیک."), "محافظ": ("city", "🛡️", "محافظت شبانه."),
-    "جادوگر": ("city", "🔮", "نجات/سم یک بار."), "قاضی": ("city", "⚖️", "محکوم به سکوت."),
-    "دلقک": ("jester", "🃏", "با رأی مردم ببر."), "شهروند": ("city", "👤", "اکشن شبانه نداری."),
-}
-DIST = {
-    6: ["رئیس مافیا","دکتر","کارآگاه","شهروند","شهروند","شهروند"],
-    7: ["رئیس مافیا","دکتر","کارآگاه","تک‌تیرانداز","شهروند","شهروند","شهروند"],
-    8: ["رئیس مافیا","مافیا","دکتر","کارآگاه","تک‌تیرانداز","محافظ","جادوگر","شهروند"],
-    9: ["رئیس مافیا","مافیا","دکتر","کارآگاه","تک‌تیرانداز","محافظ","جادوگر","دلقک","شهروند"],
-    10: ["رئیس مافیا","مافیا","مافیا","دکتر","کارآگاه","تک‌تیرانداز","محافظ","جادوگر","دلقک","شهروند"],
-    11: ["رئیس مافیا","مافیا","مافیا","دکتر","کارآگاه","تک‌تیرانداز","محافظ","جادوگر","قاضی","دلقک","شهروند"],
-    12: ["رئیس مافیا","مافیا","مافیا","دکتر","کارآگاه","تک‌تیرانداز","محافظ","جادوگر","قاضی","دلقک","شهروند","شهروند"],
-    13: ["رئیس مافیا","مافیا","مافیا","مافیا","دکتر","کارآگاه","تک‌تیرانداز","محافظ","جادوگر","قاضی","دلقک","شهروند","شهروند"],
-    14: ["رئیس مافیا","مافیا","مافیا","مافیا","دکتر","کارآگاه","تک‌تیرانداز","محافظ","جادوگر","قاضی","دلقک","شهروند","شهروند","شهروند"],
-    15: ["رئیس مافیا","مافیا","مافیا","مافیا","دکتر","کارآگاه","تک‌تیرانداز","محافظ","جادوگر","قاضی","دلقک","شهروند","شهروند","شهروند","شهروند"],
-}
-BOT_NAMES = ["🦅 کاوه","🐍 سارا","🐺 رضا","🦂 مریم","🐉 آرش","🦈 بهرام","🦊 نگار","🐊 سام"]
+    def bump(self, k):
+        self.setkv(k, int(self.kv(k, "0")) + 1)
 
-class Game:
-    def __init__(self, chat_id, host_id):
-        self.chat_id, self.host_id = chat_id, host_id
-        self.players, self.state, self.day = {}, "lobby", 1
-        self.phase_id, self.timer_msg_id = 0, None
-        self.actions, self.night_done, self.votes = {}, set(), {}
-        self.vote_eligible, self.silenced, self.runoff_candidates = set(), set(), []
-        self.shadow_used = self.sniper_used = self.witch_heal_used = self.witch_poison_used = False
-        self.last_doc = self.last_guard = None
-        self.is_offline = chat_id < 0
-    def main_chat(self): return self.host_id if self.chat_id < 0 else self.chat_id
-    def alive(self): return {u:p for u,p in self.players.items() if p["alive"]}
-    def alive_mafia(self): return {u:p for u,p in self.alive().items() if p["team"]=="mafia"}
-    def alive_city(self): return {u:p for u,p in self.alive().items() if p["team"]=="city"}
-    def alive_jester(self): return {u:p for u,p in self.alive().items() if p["team"]=="jester"}
-    def winner(self):
-        m, c, j = len(self.alive_mafia()), len(self.alive_city()), len(self.alive_jester())
-        return "city" if m == 0 else ("mafia" if m >= (c + j) else None)
-    def to_dict(self):
-        return {"chat_id": self.chat_id, "host_id": self.host_id, "players": {str(k): v for k, v in self.players.items()},
-            "state": self.state, "day": self.day, "shadow_used": self.shadow_used, "sniper_used": self.sniper_used,
-            "witch_heal_used": self.witch_heal_used, "witch_poison_used": self.witch_poison_used,
-            "last_doc": self.last_doc, "last_guard": self.last_guard, "is_offline": self.is_offline}
-    @staticmethod
-    def from_dict(d):
-        g = Game(int(d["chat_id"]), int(d["host_id"]))
-        g.players = {int(k): v for k, v in d["players"].items()}
-        g.state, g.day = d["state"], d["day"]
-        g.shadow_used, g.sniper_used = d["shadow_used"], d["sniper_used"]
-        g.witch_heal_used, g.witch_poison_used = d["witch_heal_used"], d["witch_poison_used"]
-        g.last_doc, g.last_guard = d["last_doc"], d["last_guard"]
-        g.is_offline = d.get("is_offline", False)
-        if g.state in ("night","voting","runoff"): g.state = "day"
-        return g
+    def log(self, uid, kind, info=""):
+        self.x("INSERT INTO events(ts,uid,kind,info) VALUES(?,?,?,?)",
+               (now_iso(), uid, kind, info[:200]))
 
-def player_list_html(g):
-    return "\n".join(f"{i}. {'🟢' if p['alive'] else '💀'} <b>{esc(p['name'])}</b>{' 🤖' if u<0 else ''}" for i,(u,p) in enumerate(g.players.items(), 1))
+    def events(self, n=12):
+        return self.rows("SELECT * FROM events ORDER BY id DESC LIMIT ?", (n,))
 
-def kb_targets(g, prefix, exclude=None, extra=None):
-    items = [(u,p) for u,p in g.alive().items() if u != exclude]
-    rows = [[InlineKeyboardButton(p["name"], callback_data=f"{prefix}:{u}") for u,p in items[i:i+2]] for i in range(0, len(items), 2)]
-    if extra: rows.extend(extra)
-    rows.append([InlineKeyboardButton("❌ لغو", callback_data="cancel")])
-    return InlineKeyboardMarkup(rows)
+    def charge(self, uid):
+        r = self.get(uid)
+        t = today()
+        if r["day"] != t:
+            self.x("UPDATE users SET day=?, day_count=1 WHERE id=?", (t, uid))
+            return 1
+        self.x("UPDATE users SET day_count=day_count+1 WHERE id=?", (uid,))
+        return r["day_count"] + 1
 
-async def start_night(cid, ctx):
-    g = games.get(cid)
-    if not g: return
-    g.state, g.actions, g.night_done = "night", {}, set(); save_games()
-    for u, p in g.alive().items():
-        if u < 0: continue
-        r = p["role"]
-        try:
-            if r == "رئیس مافیا":
-                await safe_send(ctx.bot, u, f"👑 <b>شب {g.day}</b>\n<blockquote>🎯 هدف؟</blockquote>", reply_markup=kb_targets(g, "night:mkill", extra=[[InlineKeyboardButton("✅ پایان", callback_data="night:done")]]))
-                if not g.shadow_used: await safe_send(ctx.bot, u, "🌑 <b>سایه سیاه:</b>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🌑 فعال", callback_data="night:shadow")]]))
-            elif r == "مافیا": await safe_send(ctx.bot, u, f"🔫 <b>شب {g.day}</b>", reply_markup=kb_targets(g, "night:mkill", extra=[[InlineKeyboardButton("✅ پایان", callback_data="night:done")]]))
-            elif r == "دکتر": await safe_send(ctx.bot, u, f"💉 <b>شب {g.day}</b>", reply_markup=kb_targets(g, "night:doc", exclude=g.last_doc, extra=[[InlineKeyboardButton("⏭ رد", callback_data="night:done")]]))
-            elif r == "کارآگاه": await safe_send(ctx.bot, u, f"🕵️‍♂️ <b>شب {g.day}</b>", reply_markup=kb_targets(g, "night:det", exclude=u, extra=[[InlineKeyboardButton("⏭ رد", callback_data="night:done")]]))
-            elif r == "تک‌تیرانداز" and not g.sniper_used: await safe_send(ctx.bot, u, f"🎯 <b>شب {g.day}</b>", reply_markup=kb_targets(g, "night:snip", exclude=u, extra=[[InlineKeyboardButton("⏭ نمی‌زنم", callback_data="night:done")]]))
-            elif r == "محافظ": await safe_send(ctx.bot, u, f"🛡️ <b>شب {g.day}</b>", reply_markup=kb_targets(g, "night:guard", exclude=g.last_guard, extra=[[InlineKeyboardButton("⏭ رد", callback_data="night:done")]]))
-            elif r == "جادوگر":
-                rows = []
-                if not g.witch_heal_used: rows.append([InlineKeyboardButton("💊 نجات", callback_data="night:wheal")])
-                if not g.witch_poison_used: rows.append([InlineKeyboardButton("☠️ سم", callback_data="night:wpoison")])
-                rows.append([InlineKeyboardButton("🔮 بی‌کار", callback_data="night:done")])
-                await safe_send(ctx.bot, u, f"🔮 <b>شب {g.day}</b>", reply_markup=InlineKeyboardMarkup(rows))
-            elif r == "قاضی": await safe_send(ctx.bot, u, f"⚖️ <b>شب {g.day}</b>", reply_markup=kb_targets(g, "night:judge", exclude=u, extra=[[InlineKeyboardButton("⏭ رد", callback_data="night:done")]]))
-            else: await safe_send(ctx.bot, u, f"😴 <b>شب {g.day}</b>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ آماده", callback_data="night:done")]]))
-        except: pass
-    await asyncio.sleep(NIGHT_TIME)
-    await resolve_night(cid, ctx)
+    def add_msg(self, uid, role, content):
+        self.x("INSERT INTO msgs(uid,role,content,ts) VALUES(?,?,?,?)",
+               (uid, role, content[:4000], now_iso()))
+        self.x("DELETE FROM msgs WHERE uid=? AND id NOT IN "
+               "(SELECT id FROM msgs WHERE uid=? ORDER BY id DESC LIMIT 16)", (uid, uid))
 
-async def resolve_night(cid, ctx):
-    g = games.get(cid)
-    if not g or g.state != "night": return
-    g.state, g.phase_id = "resolving", g.phase_id + 1
-    a = g.actions
-    deaths = set()
-    notes = []
-    for x in [a.get("mkill"), a.get("mkill2")]:
-        if x and x not in (a.get("doc"), a.get("guard"), a.get("wheal")): deaths.add(x)
-    if a.get("wpoison"): deaths.add(a.get("wpoison"))
-    if a.get("snip"):
-        if g.players[a["snip"]]["team"] == "mafia": deaths.add(a["snip"])
-        else:
-            for u,p in g.alive().items():
-                if p["role"] == "تک‌تیرانداز": deaths.add(u)
-    dead_names = []
-    for d in deaths:
-        if d in g.players and g.players[d]["alive"]:
-            g.players[d]["alive"] = False
-            p = g.players[d]
-            dead_names.append(f"🩸 <b>{esc(p['name'])}</b> — {ROLES[p['role']][1]} <b>{esc(p['role'])}</b>")
-    g.last_doc, g.last_guard = a.get("doc"), a.get("guard")
-    save_games()
-    lines = [f"☀️ <b>صبح روز {g.day}</b>"]
-    if dead_names: lines.append("💀 <b>کشته‌ها:</b>"); lines.extend(f"<blockquote>{x}</blockquote>" for x in dead_names)
-    else: lines.append("🕊️ <b>کسی نمرد!</b>")
-    await safe_send(ctx.bot, g.main_chat(), "\n".join(lines))
-    w = g.winner()
-    if w: return await end_game(cid, ctx, w)
-    g.state = "day"; save_games()
-    await safe_send(ctx.bot, g.main_chat(), f"🗣️ روز {g.day} — بحث و /vote", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🗳 رأی‌گیری", callback_data="host:vote")]]))
-    await asyncio.sleep(DAY_TIME)
-    await start_vote_flow(cid, ctx)
+    def history(self, uid, n=8):
+        r = self.rows("SELECT role,content FROM msgs WHERE uid=? ORDER BY id DESC LIMIT ?", (uid, n))
+        r.reverse()
+        return r
 
-async def start_vote_flow(cid, ctx):
-    g = games.get(cid)
-    if not g or g.state not in ("day", "runoff"): return
-    g.state, g.votes = "voting", {}
-    g.vote_eligible = set(g.alive().keys()) - g.silenced if g.state == "day" else set(g.alive().keys())
-    for b in [u for u in g.vote_eligible if u < 0]:
-        cands = [u for u in g.vote_eligible if u != b]
-        if cands: g.votes[b] = random.choice(cands)
-    await safe_send(ctx.bot, g.main_chat(), f"🗳️ <b>رأی‌گیری روز {g.day}</b>")
-    for u in g.vote_eligible:
-        if u < 0: continue
-        try:
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton(g.players[x]["name"], callback_data=f"vote:{x}")] for x in g.runoff_candidates]) if g.state=="runoff" and g.runoff_candidates else kb_targets(g, "vote", exclude=u)
-            await safe_send(ctx.bot, u, f"🗳️ <b>رأی روز {g.day}</b>", reply_markup=kb)
-        except: pass
-    await asyncio.sleep(RUNOFF_TIME if g.state == "runoff" else VOTE_TIME)
-    await resolve_vote(cid, ctx)
+    def clear(self, uid):
+        self.x("DELETE FROM msgs WHERE uid=?", (uid,))
 
-async def resolve_vote(cid, ctx):
-    g = games.get(cid)
-    if not g or g.state != "voting": return
-    if not g.votes: await safe_send(ctx.bot, g.main_chat(), "🤷 رأی نیومد!"); return await next_night(cid, ctx)
-    tally = {}
-    for t in g.votes.values(): tally[t] = tally.get(t, 0) + 1
-    mx = max(tally.values()); top = [t for t,c in tally.items() if c == mx]
-    if len(top) > 1 and not g.runoff_candidates:
-        g.runoff_candidates, g.state = top, "runoff"
-        await safe_send(ctx.bot, g.main_chat(), "⚖️ <b>تساوی! رأی مجدد</b>")
-        return await start_vote_flow(cid, ctx)
-    elim = random.choice(top) if len(top) > 1 else top[0]
-    p = g.players[elim]; p["alive"] = False; save_games()
-    await safe_send(ctx.bot, g.main_chat(), f"🩸 <b>{esc(p['name'])}</b> اعدام! نقش: {ROLES[p['role']][1]} <b>{esc(p['role'])}</b>")
-    if p["team"] == "jester": return await end_game(cid, ctx, "jester", special_uid=elim)
-    w = g.winner()
-    if w: return await end_game(cid, ctx, w)
-    await next_night(cid, ctx)
+    def map_set(self, mid, uid):
+        self.x("INSERT OR REPLACE INTO rmap(mid,uid) VALUES(?,?)", (mid, uid))
 
-async def next_night(cid, ctx):
-    g = games.get(cid)
-    if not g: return
-    g.day += 1; g.runoff_candidates, g.state = [], "night"; save_games()
-    await safe_send(ctx.bot, g.main_chat(), f"🌙 <b>شب {g.day}...</b>")
-    await start_night(cid, ctx)
+    def map_get(self, mid):
+        return self.one("SELECT uid FROM rmap WHERE mid=?", (mid,))
 
-async def end_game(cid, ctx, winner, special_uid=None):
-    g = games.pop(cid, None)
-    if not g: return
-    banner = "🔴 <b>مافیا برد!</b>" if winner == "mafia" else ("🔵 <b>شهر برد!</b>" if winner == "city" else "🃏 <b>دلقک برد!</b>")
-    lines = [banner, "", "🎭 <b>نقش‌ها:</b>"]
-    for u, p in g.players.items():
-        lines.append(f"<blockquote>{ROLES[p['role']][1]} <b>{esc(p['name'])}</b> — {esc(p['role'])}</blockquote>")
-        won = (winner=="mafia" and p["team"]=="mafia") or (winner=="city" and p["team"]=="city") or (winner=="jester" and u==special_uid)
-        record_stats(u, p["name"], won)
-        if u > 0: user_game.pop(u, None)
-    save_games()
-    await safe_send(ctx.bot, g.main_chat(), "\n".join(lines), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔁 مجدد", callback_data=f"rematch:{'off' if g.is_offline else 'grp'}")]]))
+    def ticket_open(self, uid):
+        t = now_iso()
+        self.x("INSERT INTO tickets(uid,opened,last,status) VALUES(?,?,?,'open') "
+               "ON CONFLICT(uid) DO UPDATE SET last=excluded.last, status='open'", (uid, t, t))
 
-async def start_offline(update, ctx, size=6):
-    uid, cid = update.effective_user.id, -update.effective_user.id
-    if cid in games: return await safe_send(ctx.bot, uid, "⚠️ بازی فعال داری! /endgame")
-    g = Game(cid, uid); g.is_offline = True; g.host_id = uid
-    g.players[uid] = {"name": f"😎 {update.effective_user.first_name}", "role": None, "team": None, "alive": True}
-    used, bid = {g.players[uid]["name"]}, -2001
-    while len(g.players) < size:
-        g.players[bid] = {"name": random.choice(BOT_NAMES), "role": None, "team": None, "alive": True}
-        bid -= 1
-    roles = DIST[size].copy(); random.shuffle(roles)
-    ids = list(g.players.keys()); random.shuffle(ids)
-    for i, r in zip(ids, roles): g.players[i]["role"], g.players[i]["team"] = r, ROLES[r][0]
-    g.state, g.day = "night", 1; games[cid] = g; user_game[uid] = cid
-    r = g.players[uid]["role"]
-    await safe_send(ctx.bot, uid, f"🤖 <b>آفلاین {size} نفره</b>\n<blockquote>🎭 {ROLES[r][1]} <b>{esc(r)}</b>\n{esc(ROLES[r][2])}</blockquote>")
-    await start_night(cid, ctx)
+    def ticket_touch(self, uid):
+        self.x("UPDATE tickets SET last=? WHERE uid=?", (now_iso(), uid))
 
-async def cmd_newgame(update, ctx):
-    if update.effective_chat.type == "private": return await update.message.reply_text("توی گروه! /offline برای تمرین")
-    cid, uid = update.effective_chat.id, update.effective_user.id
-    if cid in games: return await update.message.reply_text("⚠️ بازی فعال! /endgame")
-    g = Game(cid, uid); g.players[uid] = {"name": update.effective_user.first_name, "role": None, "team": None, "alive": True}
-    games[cid] = g; user_game[uid] = cid; save_games()
-    await update.message.reply_text(f"🕶️ <b>لابی مافیا</b>\n<blockquote>👑 {esc(update.effective_user.first_name)}\n👥 {len(g.players)}/15</blockquote>\n🔥 /join", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🎮 پیوستن", callback_data="lobby:join"), InlineKeyboardButton("🚀 شروع", callback_data="lobby:start")]]))
+    def ticket_close(self, uid):
+        self.x("UPDATE tickets SET status='closed' WHERE uid=?", (uid,))
 
-async def cmd_join(update, ctx):
-    cid, uid = update.effective_chat.id, update.effective_user.id
-    if cid not in games or games[cid].state != "lobby": return await update.message.reply_text("❌ لابی فعال نیست.")
-    g = games[cid]
-    if uid in g.players or len(g.players) >= 15: return await update.message.reply_text("❌")
-    g.players[uid] = {"name": update.effective_user.first_name, "role": None, "team": None, "alive": True}
-    user_game[uid] = cid; save_games()
-    await update.message.reply_text(f"✅ <b>{esc(update.effective_user.first_name)}</b> اومد ({len(g.players)}/15)", parse_mode=ParseMode.HTML)
+    def tickets_open(self):
+        return self.rows("SELECT * FROM tickets WHERE status='open' ORDER BY last DESC LIMIT 15")
 
-async def cmd_leave(update, ctx):
-    cid, uid = update.effective_chat.id, update.effective_user.id
-    if cid not in games or games[cid].state != "lobby" or uid == games[cid].host_id: return
-    if uid in games[cid].players: del games[cid].players[uid]; save_games(); await update.message.reply_text("🚪 خارج شدی.")
+db = DB(DB_PATH)
 
-async def cmd_startgame(update, ctx):
-    cid, uid = update.effective_chat.id, update.effective_user.id
-    g = games.get(cid)
-    if not g or uid != g.host_id: return await update.message.reply_text("❌ فقط میزبان!")
-    if len(g.players) < 1: return await update.message.reply_text("❌")
-    if len(g.players) < 6:
-        bid = -2001
-        while len(g.players) < 6:
-            g.players[bid] = {"name": random.choice(BOT_NAMES), "role": None, "team": None, "alive": True}; bid -= 1
-    n = len(g.players)
-    roles = DIST.get(n, DIST[6]).copy(); random.shuffle(roles)
-    uids = list(g.players.keys()); random.shuffle(uids)
-    for u, r in zip(uids, roles):
-        g.players[u]["role"], g.players[u]["team"] = r, ROLES[r][0]
-        if u > 0: user_game[u] = cid
-    g.state, g.day = "night", 1; save_games()
-    for u, p in g.players.items():
-        if u < 0: continue
-        t, e, d = ROLES[p["role"]]
-        try: await safe_send(ctx.bot, u, f"🕶️ <b>نقش محرمانه</b>\n<blockquote>{e} <b>{esc(p['role'])}</b></blockquote>\n{esc(d)}")
-        except: pass
-    await safe_send(ctx.bot, cid, f"🎬 <b>{n} نفره شد!</b>\n🌙 شب ۱...")
-    await start_night(cid, ctx)
+# ---------------- کیبوردها ----------------
+def kb(rows):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(t, callback_data=d) for t, d in r] for r in rows])
 
-async def cmd_vote(update, ctx):
-    cid, uid = update.effective_chat.id, update.effective_user.id
-    if cid not in games or games[cid].host_id != uid: return
-    await start_vote_flow(cid, ctx)
+def main_kb(uid):
+    rows = [
+        [("💬 گفت‌وگوی هوشمند", "m:chat"), ("🆘 پشتیبانی", "m:support")],
+        [("🧠 حافظه من", "m:mem"), ("📖 راهنما", "m:help")],
+    ]
+    if uid == ADMIN:
+        rows.append([("🛠 پنل مدیریت", "m:admin")])
+    return kb(rows)
 
-async def cmd_endgame(update, ctx):
-    cid, uid = update.effective_chat.id, update.effective_user.id
-    if cid not in games: return await update.message.reply_text("❌ بازی فعال نیست.")
-    if uid != games[cid].host_id and not is_admin(uid): return
-    g = games.pop(cid, None)
-    if g:
-        for u in g.players:
-            if u > 0: user_game.pop(u, None)
-    save_games(); await update.message.reply_text("🛑 بسته شد.")
+def back_kb():
+    return kb([[("🔙 منوی اصلی", "m:main")]])
 
-async def cmd_offline(update, ctx):
-    if update.effective_chat.type != "private": return await update.message.reply_text("آفلاین در چت خصوصی /offline")
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("۶ نفره ⚡", callback_data="off:start:6")],[InlineKeyboardButton("۸ نفره 🔥", callback_data="off:start:8")]])
-    await update.message.reply_text("🎮 <b>آفلاین مافیای سیاه</b>", parse_mode=ParseMode.HTML, reply_markup=kb)
+def support_kb():
+    return kb([[("🔚 پایان گفت‌وگو با پشتیبانی", "sup:close")], [("🔙 منو", "m:main")]])
 
-# ================== ADMIN/SUPPORT ==================
-async def cmd_makeadmin(update, ctx):
-    config["admin_id"] = update.effective_user.id; save_config()
-    await update.message.reply_text(f"👑 <b>ادمین اصلی شدی!</b>\n<blockquote>🆔 <code>{update.effective_user.id}</code></blockquote>\n\n<code>/adminpanel /users /sysstats /broadcast /ban /debug</code>", parse_mode=ParseMode.HTML)
+def offer_kb():
+    return kb([[("🆘 ارسال به پشتیبانی", "ask:sup")], [("🔙 منو", "m:main")]])
 
-async def cmd_debug(update, ctx):
-    if not is_admin(update.effective_user.id): return
-    await update.message.reply_text(f"🔧 <b>Debug</b>\n<blockquote>👑 {config.get('admin_id')}\n👥 {len(stats)} users\n🎮 {len([c for c in games if c>0])} games\n🕐 {int(time.time()-START_TIME)}s\n🌐 {'Webhook' if WEBHOOK_URL else 'Polling'}</blockquote>", parse_mode=ParseMode.HTML)
-
-async def cmd_adminpanel(update, ctx):
-    if not is_admin(update.effective_user.id): return
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("👥 کاربران", callback_data="adm:users")],[InlineKeyboardButton("📊 آمار", callback_data="adm:sysstats")],[InlineKeyboardButton("🚫 بن‌شده‌ها", callback_data="adm:banned")]])
-    await update.message.reply_text(f"👑 <b>پنل ادمین</b>\n<blockquote>👥 {len(stats)} کاربر</blockquote>", parse_mode=ParseMode.HTML, reply_markup=kb)
-
-async def cmd_users(update, ctx):
-    if not is_admin(update.effective_user.id): return
-    if not stats: return await update.message.reply_text("خالیه.")
-    items = sorted(stats.items(), key=lambda x: x[1].get("last_seen", 0), reverse=True)[:30]
-    lines = [f"👥 <b>{len(stats)} کاربر:</b>"] + [f"{'🚫 ' if int(k) in (config.get('banned') or []) else ''}<b>{esc(s.get('name','?'))}</b>{' @'+esc(s['username']) if s.get('username') else ''} — <code>{k}</code>" for k,s in items]
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
-
-async def cmd_userinfo(update, ctx):
-    if not is_admin(update.effective_user.id): return
-    target = update.message.reply_to_message.from_user.id if update.message.reply_to_message else None
-    if not target:
-        try: target = int(update.message.text.split(maxsplit=1)[1])
-        except: return await update.message.reply_text("آیدی بده یا ریپلای کن")
-    s = stats.get(str(target))
-    if not s: return await update.message.reply_text("کاربر نیست.")
-    await update.message.reply_text(f"👤 <b>اطلاعات</b>\n<blockquote>🆔 <code>{target}</code>\n📛 <b>{esc(s.get('name','?'))}</b>\n🏆 {s.get('wins',0)}/{s.get('games',0)}\n💬 {s.get('messages',0)} | 🎨 {s.get('ai_calls',0)}</blockquote>", parse_mode=ParseMode.HTML)
-
-async def cmd_broadcast(update, ctx):
-    if not is_admin(update.effective_user.id): return
-    parts = update.message.text.split(maxsplit=1)
-    if len(parts) < 2: return await update.message.reply_text("فرمت: /broadcast متن")
-    m = await update.message.reply_text("📤 در حال ارسال...")
-    sent = failed = 0
-    for k in list(stats.keys()):
-        try:
-            uid = int(k)
-            if uid in (config.get("banned") or []): continue
-            await ctx.bot.send_message(uid, f"📢 <b>پیام مدیریت:</b>\n\n{esc(parts[1])}", parse_mode=ParseMode.HTML)
-            sent += 1
-            if sent % 20 == 0: await asyncio.sleep(1)
-        except: failed += 1
-    await m.edit_text(f"✅ {sent} | ❌ {failed}")
-
-async def cmd_ban(update, ctx):
-    if not is_admin(update.effective_user.id): return
-    target = update.message.reply_to_message.from_user.id if update.message.reply_to_message else None
-    if not target:
-        try: target = int(update.message.text.split(maxsplit=1)[1])
-        except: return
-    if target == config.get("admin_id"): return await update.message.reply_text("خودت رو نه!")
-    bl = config.get("banned") or []
-    if target not in bl: bl.append(target); config["banned"] = bl; save_config(); await update.message.reply_text(f"🚫 <code>{target}</code> بن شد.", parse_mode=ParseMode.HTML)
-
-async def cmd_unban(update, ctx):
-    if not is_admin(update.effective_user.id): return
-    try: target = int(update.message.text.split(maxsplit=1)[1])
-    except: return
-    bl = config.get("banned") or []
-    if target in bl: bl.remove(target); config["banned"] = bl; save_config(); await update.message.reply_text("✅ آنبن شد.")
-
-async def cmd_banned(update, ctx):
-    if not is_admin(update.effective_user.id): return
-    bl = config.get("banned") or []
-    await update.message.reply_text("خالیه." if not bl else "🚫:\n" + "\n".join(f"<code>{b}</code>" for b in bl), parse_mode=ParseMode.HTML)
-
-async def cmd_sysstats(update, ctx):
-    if not is_admin(update.effective_user.id): return
-    await update.message.reply_text(f"📊 <b>آمار</b>\n<blockquote>👥 {len(stats)}\n🎮 {sum(s.get('games',0) for s in stats.values())}\n💬 {sum(s.get('messages',0) for s in stats.values())}\n🎨 {sum(s.get('ai_calls',0) for s in stats.values())}\n🕐 {int(time.time()-START_TIME)}s</blockquote>", parse_mode=ParseMode.HTML)
-
-async def cmd_backup(update, ctx):
-    if not is_admin(update.effective_user.id): return
-    save_stats(); save_config(); save_support(); save_games()
-    for f in [STATS_FILE, CONFIG_FILE, SUPPORT_FILE, GAME_FILE]:
-        if os.path.exists(f):
-            try: await update.message.reply_document(document=InputFile(f, filename=f))
-            except: pass
-
-async def cmd_setchannel(update, ctx):
-    if not is_admin(update.effective_user.id): return
-    parts = update.message.text.split(maxsplit=2)
-    if len(parts) < 2: return await update.message.reply_text("فرمت: /setchannel @channel")
-    ch = parts[1]
-    link = parts[2] if len(parts) == 3 else (f"https://t.me/{ch.lstrip('@')}" if ch.startswith("@") else "")
-    try:
-        chat = await ctx.bot.get_chat(ch)
-        config["channel"], config["link"], config["force_join"] = ch, link, True; save_config()
-        await update.message.reply_text(f"✅ قفل فعال! {esc(chat.title or ch)}", parse_mode=ParseMode.HTML)
-    except Exception as e: await update.message.reply_text(f"❌ {e}")
-
-async def cmd_delchannel(update, ctx):
-    if not is_admin(update.effective_user.id): return
-    config["force_join"], config["channel"], config["link"] = False, "", ""; save_config()
-    await update.message.reply_text("🔓 قفل برداشته شد.")
-
-async def cmd_profile(update, ctx):
-    k = str(update.effective_user.id)
-    if k not in stats: return await update.message.reply_text("هنوز بازی نکردی! /offline یا /newgame")
-    s = stats[k]
-    await update.message.reply_text(f"👤 <b>{esc(s.get('name','?'))}</b>\n<blockquote>🏅 {get_rank(s.get('wins',0))}\n🏆 {s.get('wins',0)} | 🎮 {s.get('games',0)}\n🪙 {s.get('coins',0)} | 💬 {s.get('messages',0)} | 🎨 {s.get('ai_calls',0)}</blockquote>", parse_mode=ParseMode.HTML)
-
-async def cmd_top(update, ctx):
-    if not stats: return await update.message.reply_text("آماری نیست.")
-    top = sorted(stats.values(), key=lambda x: x.get("wins", 0), reverse=True)[:10]
-    await update.message.reply_text("👑 <b>برترین‌ها</b>\n" + "\n".join(f"{i}. <b>{esc(s.get('name','?'))}</b> — 🏆 {s.get('wins',0)}" for i,s in enumerate(top,1)), parse_mode=ParseMode.HTML)
-
-async def cmd_support(update, ctx):
-    if update.effective_chat.type != "private": return await update.message.reply_text("پشتیبانی در DM /support")
-    uid = update.effective_user.id
-    if is_admin(uid): return await update.message.reply_text("👑 ادمینی!")
-    tid = user_active_ticket.get(uid)
-    if not tid or tid not in tickets or not tickets[tid].get("open", True):
-        tid = str(next_ticket_id); next_ticket_id += 1
-        tickets[tid] = {"uid": uid, "open": True}; user_active_ticket[uid] = tid; save_support()
-    await update.message.reply_text(f"📞 <b>پشتیبانی #{tid}</b>\n<blockquote>پیامت رو بفرست</blockquote>", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔒 بستن", callback_data=f"sup:close:{tid}")]]))
-
-async def cmd_reply(update, ctx):
-    if update.effective_chat.type != "private" or not is_admin(update.effective_user.id): return
-    parts = update.message.text.split(maxsplit=2)
-    if len(parts) < 2: return await update.message.reply_text("فرمت: /reply TID متن")
-    tid = parts[1].lstrip("#")
-    if tid not in tickets: return await update.message.reply_text("❌ تیکت نیست.")
-    if len(parts) == 3:
-        hdr = await safe_send(ctx.bot, tickets[tid]["uid"], f"📩 <b>پاسخ — #{tid}</b>\n<blockquote>{esc(parts[2])}</blockquote>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔒 بستن", callback_data=f"sup:close:{tid}")]]))
-        if hdr: msg_map[("user", hdr.message_id)] = tid
-        await update.message.reply_text("✅ رفت.")
-    else:
-        admin_pending_reply[update.effective_user.id] = tid
-        await update.message.reply_text(f"✍️ پاسخ #{tid} رو بفرست:")
-
-GUIDE_TEXT = (
-    "📘 <b>راهنمای کامل مافیای سیاه</b> 🕶️\n\n"
-    "🎮 <b>گروهی:</b> <code>/newgame → /join → /startgame</code>\n"
-    "🤖 <b>آفلاین:</b> <code>/offline</code>\n\n"
-    "💬 <b>چت با AI:</b> تو DM هر پیامی بنویسی جواب می‌گیری!\n"
-    "🎭 <b>شخصیت‌ها:</b> /mode (کرجی، رسمی، طنز، رمانتیک، هکر، حکیم)\n\n"
-    "🎨 <b>ساخت عکس:</b> «عکس شیر خفن بساز» یا <code>/ai پرامپت</code>\n"
-    "🎬 <b>انیمیشن:</b> «ویدیو رقص آتش بساز» (GIF متحرک)\n"
-    "🎨 <b>استایل:</b> /style | 🖼️ <b>HD:</b> /hq | 🎯 <b>مدل:</b> /model\n"
-    "❓ <b>سوال:</b> /ask سوال\n\n"
-    "📞 <b>پشتیبانی:</b> /support\n👑 <b>ادمین:</b> /adminpanel"
-)
-
-def main_menu_kb():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💬 چت با AI", callback_data="info:chat_help"), InlineKeyboardButton("🎨 ساخت عکس", callback_data="info:img_help")],
-        [InlineKeyboardButton("🎭 شخصیت چت", callback_data="cmd:mode"), InlineKeyboardButton("🎬 انیمیشن", callback_data="info:vid_help")],
-        [InlineKeyboardButton("🎮 آفلاین", callback_data="off:start:6"), InlineKeyboardButton("📘 راهنما", callback_data="info:guide")],
-        [InlineKeyboardButton("📞 پشتیبانی", callback_data="sup:open"), InlineKeyboardButton("👤 پروفایل", callback_data="info:profile")],
-        [InlineKeyboardButton("🏆 برترین‌ها", callback_data="info:top")]
+def admin_kb():
+    st = "🟢 آنلاین" if db.kv("sup", "online") == "online" else "🔴 آفلاین"
+    nj = "🔔 اعلان ورود: روشن" if db.kv("nj", "1") == "1" else "🔕 اعلان ورود: خاموش"
+    return kb([
+        [("📊 آمار", "a:stats"), ("👥 کاربران", "a:users")],
+        [("📋 ورود/خروج", "a:events"), ("🎫 تیکت‌های باز", "a:tickets")],
+        [("📣 پیام همگانی", "a:bc"), ("⚙️ سقف روزانه", "a:limit")],
+        [("🚫 مسدودسازی", "a:ban"), ("✅ آزادسازی", "a:unban")],
+        [("🔎 پرونده کاربر", "a:whois"), (st, "a:status")],
+        [(nj, "a:nj")],
+        [("🔙 منو", "m:main")],
     ])
 
-async def cmd_start(update, ctx):
-    uid = update.effective_user.id
-    track_user(uid, update.effective_user)
-    if not await is_joined(ctx.bot, uid):
-        return await update.message.reply_text(gate_text(), parse_mode=ParseMode.HTML, reply_markup=gate_kb())
-    await update.message.reply_text(
-        "🕶️ <b>داداش سلام! AI قدرتمند + بازی مافیا</b> 🕶️\n"
-        "<blockquote>💬 چت هوشمند | 🎨 عکس | 🎬 انیمیشن | 🎮 مافیا\n"
-        "هر پیامی تو DM بفرستی، جواب می‌گیری!</blockquote>\n"
-        "⚔️ /newgame /offline | 📘 /guide | 🎨 /ai | 🎭 /mode",
-        parse_mode=ParseMode.HTML, reply_markup=main_menu_kb())
+def bc_kb():
+    return kb([[("✅ ارسال به همه", "bc:yes"), ("❌ لغو", "bc:no")]])
 
-async def cmd_guide(update, ctx): await update.message.reply_text(GUIDE_TEXT, parse_mode=ParseMode.HTML)
-async def cmd_rules(update, ctx):
-    await update.message.reply_text("📜 <b>نقش‌ها</b>\n" + "\n".join(f"<blockquote>{e} <b>{esc(r)}</b>: {esc(d)}</blockquote>" for r,(t,e,d) in ROLES.items()), parse_mode=ParseMode.HTML)
-async def cmd_id(update, ctx): await update.message.reply_text(f"🆔 <code>{update.effective_user.id}</code>", parse_mode=ParseMode.HTML)
+# ---------------- ابزار ----------------
+def split_text(t, n=3800):
+    t = t or "…"
+    out = []
+    while len(t) > n:
+        c = t.rfind("\n", 0, n)
+        if c < n // 2:
+            c = n
+        out.append(t[:c])
+        t = t[c:]
+    if t:
+        out.append(t)
+    return out
 
-def gated(fn):
-    async def wrapper(update, ctx):
-        uid = update.effective_user.id
-        if is_banned(uid): return
-        if not await is_joined(ctx.bot, uid):
-            if update.callback_query: await update.callback_query.answer("🔒 اول عضو کانال!", show_alert=True)
-            elif update.message: await update.message.reply_text(gate_text(), parse_mode=ParseMode.HTML, reply_markup=gate_kb())
-            return
-        return await fn(update, ctx)
-    return wrapper
-
-# ================== ROUTERS ==================
-async def cb_router(update, ctx):
-    try:
-        q = update.callback_query; await q.answer()
-        data, uid, chat_id = q.data, update.effective_user.id, update.effective_chat.id
-        track_user(uid, update.effective_user)
-        if is_banned(uid): return
-        if data == "fj:check":
-            if await is_joined(ctx.bot, uid): await q.edit_message_text("✅ <b>تایید شد!</b>", parse_mode=ParseMode.HTML)
-            else: await q.answer("❌ عضو نشدی!", show_alert=True)
-            return
-        if data == "info:guide": return await q.edit_message_text(GUIDE_TEXT, parse_mode=ParseMode.HTML)
-        if data == "info:profile": return await safe_send(ctx.bot, chat_id, "برای پروفایل /profile")
-        if data == "info:top": return await safe_send(ctx.bot, chat_id, "برای برترین‌ها /top")
-        if data == "info:chat_help": return await q.edit_message_text("💬 <b>چت با AI</b>\n<blockquote>تو چت خصوصی هر پیامی بنویسی، جواب می‌گیری!\nمثال: «سلام چطوری» یا «یه جوک بگو»</blockquote>", parse_mode=ParseMode.HTML)
-        if data == "info:img_help": return await q.edit_message_text("🎨 <b>ساخت عکس</b>\n<blockquote>«عکس شیر خفن بساز»\n«عکس دخترونه با نور نئون»\n«عکس سالن لوکس»</blockquote>", parse_mode=ParseMode.HTML)
-        if data == "info:vid_help": return await q.edit_message_text("🎬 <b>انیمیشن</b>\n<blockquote>«ویدیو رقص آتش بساز»\n«انیمیشن گربه در حال دویدن»\n(GIF متحرک ۶ فریمی)</blockquote>", parse_mode=ParseMode.HTML)
-        if data == "cmd:mode":
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton(lbl, callback_data=f"aimode:{k}")] for k, lbl in [
-                ("karaji", "🕶️ کرجی"), ("formal", "👔 رسمی"), ("funny", "😂 طنز"),
-                ("romantic", "💕 رمانتیک"), ("hacker", "💻 هکر"), ("wise", "🧙 حکیم")]])
-            return await q.edit_message_text("🎭 <b>شخصیت چت:</b>", parse_mode=ParseMode.HTML, reply_markup=kb)
-        if data.startswith("aimodel:"):
-            user_ai_model[uid] = data.split(":")[1]
-            return await q.edit_message_text(f"✅ مدل: <b>{AI_MODELS.get(user_ai_model[uid], '?')}</b>", parse_mode=ParseMode.HTML)
-        if data.startswith("aistyle:"):
-            user_ai_style[uid] = data.split(":")[1]
-            return await q.edit_message_text(f"✅ استایل: <b>{AI_STYLES.get(user_ai_style[uid], ('','?'))[1]}</b>", parse_mode=ParseMode.HTML)
-        if data.startswith("aimode:"):
-            user_personality[uid] = data.split(":")[1]
-            return await q.edit_message_text(f"✅ شخصیت: <b>{data.split(':')[1]}</b>", parse_mode=ParseMode.HTML)
-        if data.startswith("adm:"):
-            if not is_admin(uid): return
-            act = data.split(":")[1]
-            if act == "users":
-                items = sorted(stats.items(), key=lambda x: x[1].get("last_seen", 0), reverse=True)[:20]
-                return await q.edit_message_text(f"👥 <b>{len(stats)} کاربر:</b>\n" + "\n".join(f"<b>{esc(s.get('name','?'))}</b> — <code>{k}</code>" for k,s in items), parse_mode=ParseMode.HTML)
-            if act == "sysstats": return await q.edit_message_text(f"📊 {len(stats)} کاربر | {sum(s.get('games',0) for s in stats.values())} بازی", parse_mode=ParseMode.HTML)
-            if act == "banned":
-                bl = config.get("banned") or []
-                return await q.edit_message_text("خالیه." if not bl else "🚫:\n" + "\n".join(f"<code>{b}</code>" for b in bl), parse_mode=ParseMode.HTML)
-            return
-        if not await is_joined(ctx.bot, uid): return await q.answer("🔒 اول عضو کانال!", show_alert=True)
-        if data == "sup:open":
-            if is_admin(uid): return await q.answer("تو ادمینی!", show_alert=True)
-            tid = user_active_ticket.get(uid)
-            if not tid or tid not in tickets or not tickets[tid].get("open", True):
-                tid = str(next_ticket_id); next_ticket_id += 1
-                tickets[tid] = {"uid": uid, "open": True}; user_active_ticket[uid] = tid; save_support()
-            return await q.edit_message_text(f"📞 <b>پشتیبانی #{tid}</b>\n<blockquote>پیامت رو بفرست</blockquote>", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔒 بستن", callback_data=f"sup:close:{tid}")]]))
-        if data.startswith("sup:close:"):
-            tid = data.split(":")[2]; user_active_ticket.pop(uid, None)
-            if tid in tickets: tickets[tid]["open"] = False
-            save_support(); return await q.edit_message_text("🔒 بسته شد.")
-        if data.startswith("sup:reply:"):
-            if not is_admin(uid): return await q.answer("فقط مدیر!", show_alert=True)
-            admin_pending_reply[uid] = data.split(":")[2]
-            return await safe_send(ctx.bot, uid, f"✍️ پاسخ #{admin_pending_reply[uid]}:")
-        if data == "cancel": return await q.edit_message_text("❌ لغو")
-        if data.startswith("off:start:"):
-            await q.message.delete(); return await start_offline(update, ctx, int(data.split(":")[2]))
-        if data.startswith("rematch:"):
-            if data.split(":")[1] == "off":
-                await q.message.delete(); return await start_offline(update, ctx, 6)
-            return
-        if data.startswith("lobby:") and chat_id in games:
-            g = games[chat_id]; act = data.split(":")[1]
-            if act == "join":
-                if g.state != "lobby" or uid in g.players or len(g.players) >= 15: return await q.answer("نمیشه!", show_alert=True)
-                g.players[uid] = {"name": update.effective_user.first_name, "role": None, "team": None, "alive": True}
-                user_game[uid] = chat_id; save_games(); return await q.answer("✅ اومدی!")
-            if act == "start":
-                if uid != g.host_id: return await q.answer("فقط میزبان!", show_alert=True)
-                await q.message.delete()
-                class FakeU: pass
-                f = FakeU(); f.effective_chat = type("c", (), {"id": chat_id})(); f.effective_user = update.effective_user; f.message = q.message
-                return await cmd_startgame(f, ctx)
-        if data == "host:vote":
-            gcid = chat_id if chat_id in games else user_game.get(uid)
-            if not gcid or gcid not in games: return
-            if uid != games[gcid].host_id: return await q.answer("فقط میزبان!", show_alert=True)
-            await q.message.delete(); return await start_vote_flow(gcid, ctx)
-        gcid = user_game.get(uid)
-        if not gcid or gcid not in games: return
-        g = games[gcid]
-        if uid not in g.players or not g.players[uid]["alive"]: return
-        if data == "night:done":
-            g.night_done.add(uid); await q.edit_message_text("✅ ثبت شد!")
-            if len(g.night_done) >= len([u for u in g.alive() if u > 0]): await resolve_night(gcid, ctx)
-            return
-        if data.startswith("night:"):
-            if g.state != "night": return
-            parts = data.split(":"); act = parts[1]
-            if act == "shadow": g.shadow_used = g.actions["shadow"] = True; return await q.edit_message_text("🌑 فعال شد!")
-            if len(parts) < 3: return
-            target = int(parts[2])
-            if act == "mkill":
-                if "mkill" not in g.actions:
-                    g.actions["mkill"] = target
-                    if g.actions.get("shadow"): await safe_send(ctx.bot, uid, "🌑 هدف دوم:", reply_markup=kb_targets(g, "night:mkill2", exclude=target))
-                    else: await q.edit_message_text(f"🔫 <b>{esc(g.players[target]['name'])}</b>")
-                else: g.actions["mkill2"] = target; await q.edit_message_text(f"🌑 <b>{esc(g.players[target]['name'])}</b>")
-            elif act == "doc": g.actions["doc"] = target; await q.edit_message_text(f"💉 <b>{esc(g.players[target]['name'])}</b>")
-            elif act == "det":
-                res = "🔴 مافیا" if g.players[target]["team"] == "mafia" else "🔵 شهر"
-                await q.edit_message_text(f"🕵️‍♂️ <b>{esc(g.players[target]['name'])}</b>: {res}")
-            elif act == "snip": g.sniper_used, g.actions["snip"] = True, target; await q.edit_message_text(f"🎯 <b>{esc(g.players[target]['name'])}</b>")
-            elif act == "guard": g.actions["guard"] = target; await q.edit_message_text(f"🛡️ <b>{esc(g.players[target]['name'])}</b>")
-            elif act == "wheal": g.witch_heal_used = True; await safe_send(ctx.bot, uid, "💊 نجات کی؟", reply_markup=kb_targets(g, "night:wheal_t")); await q.message.delete()
-            elif act == "wheal_t": g.actions["wheal"] = target; await q.edit_message_text(f"💊 <b>{esc(g.players[target]['name'])}</b>")
-            elif act == "wpoison": g.witch_poison_used = True; await safe_send(ctx.bot, uid, "☠️ سم کی؟", reply_markup=kb_targets(g, "night:wpoison_t")); await q.message.delete()
-            elif act == "wpoison_t": g.actions["wpoison"] = target; await q.edit_message_text(f"☠️ <b>{esc(g.players[target]['name'])}</b>")
-            elif act == "judge": g.actions["judge"] = target; await q.edit_message_text(f"⚖️ <b>{esc(g.players[target]['name'])}</b>")
-            g.night_done.add(uid); save_games()
-            if len(g.night_done) >= len([u for u in g.alive() if u > 0]): await resolve_night(gcid, ctx)
-            return
-        if data.startswith("vote:") and g.state == "voting":
-            if uid not in g.vote_eligible or uid in g.votes: return await q.answer("نمیشه!", show_alert=True)
-            target = int(data.split(":")[1])
-            if not g.players[target]["alive"]: return await q.answer("مرده!", show_alert=True)
-            g.votes[uid] = target; await q.edit_message_text(f"🗳️ <b>{esc(g.players[target]['name'])}</b>")
-            if len(g.votes) >= len(g.vote_eligible): await resolve_vote(gcid, ctx)
-    except Exception as e: logger.error(f"cb err: {e}", exc_info=True)
-
-async def dm_router(update, ctx):
-    try:
-        if update.effective_chat.type != "private": return
-        uid, msg = update.effective_user.id, update.message
-        if not msg or is_banned(uid): return
-        if not await is_joined(ctx.bot, uid):
-            return await msg.reply_text(gate_text(), parse_mode=ParseMode.HTML, reply_markup=gate_kb())
-        aid = config.get("admin_id", 0)
-        if uid == aid:
-            if msg.reply_to_message and (tid := msg_map.get(("admin", msg.reply_to_message.message_id))):
-                t = tickets[tid]["uid"] if tid in tickets else None
-                if t:
-                    hdr = await safe_send(ctx.bot, t, f"📩 <b>پاسخ — #{tid}</b>\n<blockquote>↩️ ریپلای کن.</blockquote>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔒 بستن", callback_data=f"sup:close:{tid}")]]))
-                    if hdr: msg_map[("user", hdr.message_id)] = tid
-                    try: msg_map[("user", (await ctx.bot.copy_message(t, uid, msg.message_id)).message_id)] = tid
-                    except: pass
-                    return
-            if (p := admin_pending_reply.pop(uid, None)):
-                if p in tickets:
-                    t = tickets[p]["uid"]
-                    hdr = await safe_send(ctx.bot, t, f"📩 <b>پاسخ — #{p}</b>\n<blockquote>↩️ ریپلای کن.</blockquote>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔒 بستن", callback_data=f"sup:close:{p}")]]))
-                    if hdr: msg_map[("user", hdr.message_id)] = p
-                    try: msg_map[("user", (await ctx.bot.copy_message(t, uid, msg.message_id)).message_id)] = p
-                    except: pass
-                return
-        tid = msg_map.get(("user", msg.reply_to_message.message_id)) if msg.reply_to_message else None
-        tid = tid or user_active_ticket.get(uid)
-        if tid and tid in tickets and tickets[tid].get("open", True):
-            hdr = await safe_send(ctx.bot, aid, f"🎫 <b>پیام ناشناس — #{tid}</b>\n<blockquote>↩️ ریپلای کن!</blockquote>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"↩️ پاسخ #{tid}", callback_data=f"sup:reply:{tid}")]]))
-            if hdr: msg_map[("admin", hdr.message_id)] = tid
-            try: msg_map[("admin", (await ctx.bot.copy_message(aid, uid, msg.message_id)).message_id)] = tid
-            except: pass
-            await safe_send(ctx.bot, uid, f"✅ <b>رفت (تیکت #{tid})</b>", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔒 بستن", callback_data=f"sup:close:{tid}")]]))
-            return
-        img, vid, prompt = _detect_ai(msg.text or "")
-        if img or vid: return await _do_ai_image(update, ctx, prompt, is_video=vid)
-        if msg.text and not is_admin(uid): return await _do_ai_chat(update, ctx, msg.text)
-    except Exception as e: logger.error(f"dm err: {e}", exc_info=True)
-
-async def group_router(update, ctx):
-    try:
-        if update.effective_chat.type not in ("group", "supergroup"): return
-        uid = update.effective_user.id if update.effective_user else None
-        msg = update.message
-        if not uid or is_banned(uid) or not msg or not msg.text or msg.text.startswith("/"): return
-        img, vid, prompt = _detect_ai(msg.text)
-        if img or vid: await _do_ai_image(update, ctx, prompt, is_video=vid)
-    except Exception as e: logger.error(f"grp err: {e}", exc_info=True)
-
-# ================== STARTUP ==================
-application = None
-
-async def periodic_save():
-    global dirty_stats
-    while True:
-        await asyncio.sleep(60)
+async def send_long(m, text, markup=None):
+    parts = split_text(text)
+    for i, p in enumerate(parts):
+        mk = markup if i == len(parts) - 1 else None
         try:
-            if dirty_stats: save_stats(); dirty_stats = False
-        except: pass
+            await m.reply_text(p, parse_mode="Markdown", reply_markup=mk, disable_web_page_preview=True)
+        except BadRequest:
+            await m.reply_text(p, reply_markup=mk, disable_web_page_preview=True)
 
-async def webhook_handler(request):
+async def notify_admin(context, text):
     try:
-        data = await request.json()
-        update = Update.de_json(data, application.bot)
-        if update.effective_user: track_user(update.effective_user.id, update.effective_user)
-        await application.process_update(update)
-    except Exception as e: logger.error(f"wh: {e}")
-    return web.Response(text="OK")
+        await context.bot.send_message(ADMIN, text)
+    except Exception:
+        pass
 
-async def root_handler(request):
-    return web.json_response({"status": "ok", "users": len(stats), "uptime": int(time.time() - START_TIME)})
+def safe_calc(expr):
+    expr = expr.translate(FA_DIG).replace("^", "**").replace("×", "*").replace("÷", "/")
+    if not re.fullmatch(r"[0-9+\-*/(). %*]+", expr) or len(expr) > 100:
+        return None
+    if not re.search(r"[+\-*/%]", expr) or not re.search(r"\d", expr):
+        return None
+    try:
+        node = ast.parse(expr, mode="eval")
+        for n in ast.walk(node):
+            if isinstance(n, ast.Pow) and isinstance(n.right, ast.Constant) and abs(n.right.value) > 64:
+                return None
+            if not isinstance(n, (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Constant,
+                                  ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.Mod,
+                                  ast.FloorDiv, ast.USub, ast.UAdd)):
+                return None
+        val = eval(compile(node, "<calc>", "eval"), {"__builtins__": {}}, {})
+        return round(val, 8) if isinstance(val, float) else val
+    except Exception:
+        return None
 
-async def main():
-    global application
-    load_all()
-    logger.info(f"Loaded: {len(stats)} users, admin={config.get('admin_id')}")
-    application = Application.builder().token(BOT_TOKEN).build()
+def offline_answer(t):
+    s = t.lower().strip()
+    if re.search(r"سلام|درود|هی|hi|hello|hey", s):
+        return "سلام! 🌹 خوش اومدی. سؤالت رو بپرس یا از منو استفاده کن."
+    if re.search(r"چطوری|خوبی|چطوری؟|how are you", s):
+        return "من عالی‌ام! 😄 تو چطوری؟ چه کمکی ازم برمیاد؟"
+    if re.search(r"اسمت|نامت|your name|کی هستی", s):
+        return f"من {BOT_NAME} هستم 🤖 — دستیار هوشمند + پشتیبانی."
+    if re.search(r"ساعت|time", s):
+        return f"🕐 الان: {now_fa()} (به وقت تهران)"
+    if re.search(r"تاریخ|امروز|چندمه|date", s):
+        return f"📅 امروز: {now_fa()}"
+    if re.search(r"ممنون|مرسی|thanks|thank", s):
+        return "خواهش می‌کنم! 🙏 کاری داشتی در خدمتم."
+    if re.search(r"خداحافظ|بای|bye", s):
+        return "خداحافظ! 👋 هر وقت خواستی برگرد."
+    if re.search(r"سازنده|کی ساخته|developer|سازندت", s):
+        return f"سازنده و پشتیبان من: {ADMIN_USER} 👨‍💻"
+    if re.search(r"چی کار|چیکار|چه کار|بلدی|abilities", s):
+        return ("کارهایی که بلدم:\n💬 پاسخ به سؤالات (با کلید AI: هر موضوعی)\n"
+                "🧮 ماشین‌حساب (مثلاً 12*(3+4))\n🕐 ساعت و تاریخ شمسی\n"
+                "🆘 اتصال مستقیم به پشتیبانی\n👁 تحلیل عکس و 🎙 ویس (با کلید AI)")
+    return None
 
-    cmds = [
-        ("start", cmd_start), ("guide", cmd_guide), ("help", cmd_guide), ("rules", cmd_rules), ("id", cmd_id),
-        ("makeadmin", cmd_makeadmin), ("admin", cmd_makeadmin), ("adminpanel", cmd_adminpanel), ("debug", cmd_debug),
-        ("users", cmd_users), ("userinfo", cmd_userinfo), ("broadcast", cmd_broadcast),
-        ("ban", cmd_ban), ("unban", cmd_unban), ("banned", cmd_banned), ("sysstats", cmd_sysstats), ("backup", cmd_backup),
-        ("setchannel", cmd_setchannel), ("delchannel", cmd_delchannel),
-        ("profile", gated(cmd_profile)), ("stats", gated(cmd_profile)), ("top", gated(cmd_top)),
-        ("support", gated(cmd_support)), ("reply", cmd_reply),
-        ("ai", gated(cmd_ai)), ("ask", gated(cmd_ask)), ("model", gated(cmd_model)), ("style", gated(cmd_style)), ("mode", gated(cmd_mode)), ("hq", gated(cmd_hq)),
-        ("newgame", gated(cmd_newgame)), ("join", gated(cmd_join)), ("leave", gated(cmd_leave)),
-        ("startgame", gated(cmd_startgame)), ("vote", gated(cmd_vote)), ("endgame", gated(cmd_endgame)), ("offline", gated(cmd_offline)),
-    ]
-    for name, fn in cmds: application.add_handler(CommandHandler(name, fn))
-    application.add_handler(CallbackQueryHandler(cb_router))
-    application.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, dm_router))
-    application.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, group_router))
+# ---------------- هوش مصنوعی (اختیاری) ----------------
+SYS = ("تو دستیار فارسی‌زبان MAFA BOT هستی. دقیق، کامل و روان به زبان کاربر جواب بده. "
+       "کد را در بلوک کد مارک‌داون بگذار. اگر مطمئن نیستی صادقانه بگو.")
 
-    await application.initialize()
-    await application.start()
+async def ai_chat(uid, text):
+    msgs = [{"role": "system", "content": SYS}] + db.history(uid) + [{"role": "user", "content": text}]
+    async with SEM:
+        r = await HTTP.post(f"{AI_BASE}/chat/completions",
+                            headers={"Authorization": f"Bearer {AI_KEY}"},
+                            json={"model": AI_MODEL, "messages": msgs, "max_tokens": 1200})
+    r.raise_for_status()
+    db.bump("ai_calls")
+    out = (r.json()["choices"][0]["message"].get("content") or "").strip()
+    db.add_msg(uid, "user", text)
+    db.add_msg(uid, "assistant", out)
+    return out
 
-    app_web = web.Application()
-    app_web.router.add_get("/", root_handler)
-    app_web.router.add_post("/", root_handler)
-    app_web.router.add_get("/health", root_handler)
-    app_web.router.add_post("/health", root_handler)
-    app_web.router.add_post("/webhook", webhook_handler)
-    app_web.router.add_post(f"/{BOT_TOKEN}", webhook_handler)
-    runner = web.AppRunner(app_web)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
-    await site.start()
-    logger.info(f"🚀 HTTP on port {PORT}")
+async def ai_vision(uid, data, caption):
+    import base64
+    b64 = base64.b64encode(data).decode()
+    msgs = [{"role": "user", "content": [
+        {"type": "text", "text": caption or "این تصویر را کامل به فارسی توصیف و تحلیل کن."},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]}]
+    async with SEM:
+        r = await HTTP.post(f"{AI_BASE}/chat/completions",
+                            headers={"Authorization": f"Bearer {AI_KEY}"},
+                            json={"model": AI_MODEL, "messages": msgs, "max_tokens": 1000})
+    r.raise_for_status()
+    db.bump("ai_calls")
+    return r.json()["choices"][0]["message"]["content"].strip()
 
-    env_url = (WEBHOOK_URL or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
-    if env_url:
-        wh = f"{env_url}/webhook"
-        await application.bot.set_webhook(url=wh, drop_pending_updates=True)
-        logger.info(f"✅ WEBHOOK MODE: {wh}")
-    else:
-        await application.bot.delete_webhook(drop_pending_updates=True)
-        await application.updater.start_polling(drop_pending_updates=True)
-        logger.info("✅ POLLING MODE active")
+async def ai_stt(data, fname, mime):
+    async with SEM:
+        r = await HTTP.post(f"{AI_BASE}/audio/transcriptions",
+                            headers={"Authorization": f"Bearer {AI_KEY}"},
+                            files={"file": (fname, data, mime)},
+                            data={"model": "whisper-1"})
+    r.raise_for_status()
+    return r.json().get("text", "").strip()
 
-    asyncio.create_task(periodic_save())
-    await asyncio.Event().wait()
+# ---------------- پشتیبانی ----------------
+async def open_support(update, context):
+    uid = update.effective_user.id
+    db.ticket_open(uid)
+    db.log(uid, "support", "بازکردن تیکت")
+    context.user_data["mode"] = "support"
+    st = db.kv("sup", "online")
+    note = db.kv("sup_note", "")
+    line = "🟢 پشتیبانی الان آنلاین است." if st == "online" else "🔴 پشتیبانی الان آفلاین است؛ پیامت ثبت می‌شود و به‌محض آنلاین‌شدن جواب می‌گیری."
+    await update.effective_message.reply_text(
+        f"🆘 گفت‌وگو با پشتیبانی\n{line}\n{note}\n\nپیامت را بنویس (متن/عکس/ویس/فایل). "
+        f"پاسخ را همین‌جا می‌گیری.\nپشتیبان: {ADMIN_USER}", reply_markup=support_kb())
+
+async def to_support(update, context, m):
+    uid = update.effective_user.id
+    u = update.effective_user
+    db.ticket_open(uid)
+    db.ticket_touch(uid)
+    db.log(uid, "support", "پیام به پشتیبانی")
+    head = (f"🎫 پیام پشتیبانی\n👤 {u.first_name or ''} "
+            f"{'@' + u.username if u.username else ''}\n🆔 {uid}\n⏰ {now_fa()}\n"
+            f"↩️ برای پاسخ، روی پیام کپی‌شده ریپلای کن.")
+    try:
+        await context.bot.send_message(ADMIN, head)
+        cp = await context.bot.copy_message(ADMIN, m.chat_id, m.message_id)
+        db.map_set(cp.message_id, uid)
+        await m.reply_text("📨 به پشتیبانی رسید؛ منتظر پاسخ باش. 🙏", reply_markup=support_kb())
+    except Exception as e:
+        await m.reply_text(f"⚠️ ارسال به پشتیبانی ناموفق: {str(e)[:150]}")
+
+async def relay_reply(update, context, target, m):
+    try:
+        await context.bot.send_message(target, "📨 پاسخ پشتیبانی:")
+        await context.bot.copy_message(target, ADMIN, m.message_id)
+        db.ticket_touch(target)
+        db.log(target, "reply", "پاسخ پشتیبانی")
+        await m.reply_text("✅ پاسخ ارسال شد.")
+    except Forbidden:
+        db.x("UPDATE users SET blocked=1 WHERE id=?", (target,))
+        db.log(target, "leave", "مسدودکردن ربات")
+        await m.reply_text("⚠️ کاربر ربات را مسدود کرده؛ ارسال نشد.")
+
+async def fallback(update, context, m, note):
+    context.user_data["last_mid"] = m.message_id
+    await m.reply_text(note + "\nمی‌خواهی بفرستم به پشتیبانی تا انسان جواب بدهد؟", reply_markup=offer_kb())
+
+# ---------------- هندلر پیام‌ها (همه‌چیز جواب دارد) ----------------
+async def on_message(update, context):
+    m = update.effective_message
+    if not m or update.edited_message or m.chat.type != "private":
+        return
+    u = m.from_user
+    db.upsert(u)
+    db.touch(u.id)
+    row = db.get(u.id)
+    if row["banned"] and u.id != ADMIN:
+        await m.reply_text("🚫 دسترسی شما مسدود است. اعتراض: " + ADMIN_USER)
+        return
+
+    # پاسخ ادمین به تیکت (ریپلای روی پیام کپی‌شده)
+    if u.id == ADMIN and m.reply_to_message:
+        target = db.map_get(m.reply_to_message.message_id)
+        if target:
+            await relay_reply(update, context, target, m)
+            return
+
+    mode = context.user_data.get("mode", "")
+
+    # حالت‌های ادمین
+    if u.id == ADMIN and mode.startswith("a_"):
+        await admin_mode(update, context, m, mode)
+        return
+
+    # حالت پشتیبانی کاربر
+    if mode == "support":
+        await to_support(update, context, m)
+        return
+
+    # متن
+    if m.text:
+        t = m.text.strip()
+        if re.search(r"پشتیبانی|support|ادمین", t, re.I):
+            await open_support(update, context)
+            return
+        calc = safe_calc(t)
+        if calc is not None:
+            await m.reply_text(f"🧮 نتیجه: {calc}")
+            return
+        off = offline_answer(t)
+        if off:
+            await m.reply_text(off, reply_markup=back_kb())
+            return
+        if AI_KEY:
+            last = context.user_data.get("t", 0)
+            if asyncio.get_event_loop().time() - last < COOLDOWN:
+                await m.reply_text("⏳ یکی‌یکی بفرست لطفاً.")
+                return
+            context.user_data["t"] = asyncio.get_event_loop().time()
+            if db.charge(u.id) > DAILY_LIMIT:
+                await fallback(update, context, m, "⛔ سهمیه امروزت تمام شد.")
+                return
+            wait = await m.reply_text("🧠 در حال فکر کردن...")
+            try:
+                out = await ai_chat(u.id, t)
+                await wait.delete()
+                await send_long(m, out)
+                return
+            except Exception as e:
+                await wait.delete()
+                await fallback(update, context, m, f"⚠️ سرویس AI جواب نداد ({str(e)[:100]}).")
+                return
+        await fallback(update, context, m, "🤖 برای پاسخ دقیق به این سؤال، کلید AI فعال نیست.")
+        return
+
+    # عکس
+    if m.photo:
+        if AI_KEY:
+            wait = await m.reply_text("👁 در حال تحلیل عکس...")
+            try:
+                f = await m.photo[-1].get_file()
+                data = bytes(await f.download_as_bytearray())
+                out = await ai_vision(u.id, data, m.caption)
+                await wait.delete()
+                await send_long(m, out)
+                return
+            except Exception:
+                await wait.delete()
+        await fallback(update, context, m, "🖼 عکست را گرفتم.")
+        return
+
+    # ویس / صدا
+    if m.voice or m.audio:
+        if AI_KEY:
+            wait = await m.reply_text("🎧 در حال تبدیل صدا به متن...")
+            try:
+                f = await (m.voice or m.audio).get_file()
+                data = bytes(await f.download_as_bytearray())
+                mime = "audio/ogg" if m.voice else (m.audio.mime_type or "audio/mpeg")
+                fname = "voice.ogg" if m.voice else "audio.mp3"
+                txt = await ai_stt(data, fname, mime)
+                await wait.edit_text("📝 متن صوت:\n" + txt[:3500])
+                out = await ai_chat(u.id, txt)
+                await send_long(m, out)
+                return
+            except Exception:
+                await wait.delete()
+        await fallback(update, context, m, "🎙 پیامت صوتی را گرفتم.")
+        return
+
+    # فایل
+    if m.document:
+        await fallback(update, context, m, f"📁 فایل «{m.document.file_name or ''}» را گرفتم.")
+        return
+
+    # استیکر / دایس / لوکیشن / مخاطب / ویدیو / نظرسنجی
+    if m.sticker:
+        await m.reply_sticker(m.sticker.file_id)
+        return
+    if m.dice:
+        await m.reply_dice(emoji=m.dice.emoji)
+        return
+    if m.location:
+        await m.reply_text(f"📍 لوکیشنت را گرفتم: {m.location.latitude:.4f}, {m.location.longitude:.4f}",
+                           reply_markup=offer_kb())
+        context.user_data["last_mid"] = m.message_id
+        return
+    if m.contact:
+        await m.reply_text(f"👤 مخاطب «{m.contact.first_name}» را گرفتم. ✅", reply_markup=offer_kb())
+        context.user_data["last_mid"] = m.message_id
+        return
+    await fallback(update, context, m, "✅ پیامت را گرفتم.")
+
+# ---------------- ورود / خروج ----------------
+async def on_member(update, context):
+    cm = update.my_chat_member
+    if not cm or cm.chat.type != "private":
+        return
+    uid = cm.from_user.id
+    new = cm.new_chat_member.status
+    if new == "kicked":
+        db.x("UPDATE users SET blocked=1 WHERE id=?", (uid,))
+        db.log(uid, "leave", "مسدودکردن ربات (خروج)")
+        if db.kv("nj", "1") == "1":
+            await notify_admin(context, f"🔴 خروج: {cm.from_user.first_name} (🆔 {uid}) ربات را مسدود کرد.")
+    elif new == "member":
+        was = db.get(uid)
+        db.x("UPDATE users SET blocked=0 WHERE id=?", (uid,))
+        if was and was["blocked"]:
+            db.log(uid, "back", "برگشت به ربات")
+            if db.kv("nj", "1") == "1":
+                await notify_admin(context, f"🔁 برگشت: {cm.from_user.first_name} (🆔 {uid})")
+
+# ---------------- دستورها ----------------
+async def cmd_start(update, context):
+    u = update.effective_user
+    if update.effective_chat.type != "private":
+        return
+    new = db.upsert(u)
+    row = db.get(u.id)
+    if new:
+        db.log(u.id, "join", "کاربر جدید")
+        if db.kv("nj", "1") == "1":
+            n = db.one("SELECT COUNT(*) FROM users")
+            await notify_admin(context, f"🟢 ورود کاربر جدید: {u.first_name} "
+                               f"{'@' + u.username if u.username else ''} (🆔 {u.id})\n👥 کل: {n}")
+    elif row["blocked"]:
+        db.x("UPDATE users SET blocked=0 WHERE id=?", (u.id,))
+        db.log(u.id, "back", "برگشت با /start")
+    context.user_data["mode"] = ""
+    args = context.args
+    if args and args[0] == "support":
+        await open_support(update, context)
+        return
+    await update.effective_message.reply_text(
+        f"🤖 به {BOT_NAME} خوش آمدی!\n\n💬 سؤالت را بنویس\n🆘 پشتیبانی مستقیم\n"
+        f"🧮 ماشین‌حساب و 🕐 تاریخ شمسی\n\nاز منو انتخاب کن 👇",
+        reply_markup=main_kb(u.id))
+
+async def cmd_help(update, context):
+    await update.effective_message.reply_text(
+        "📖 راهنما:\n/start منو\n/support پشتیبانی\n/clear پاک‌کردن حافظه\n/stop خروج\n/id شناسه تو\n"
+        "هر متنی بفرستی جواب می‌گیری؛ اگر جواب دقیق نبود، به پشتیبانی وصل می‌شوی.\n"
+        "ادمین: /admin /status /to /close /ban /unban /whois /stats", reply_markup=back_kb())
+
+async def cmd_menu(update, context):
+    context.user_data["mode"] = ""
+    await update.effective_message.reply_text("📋 منوی اصلی:", reply_markup=main_kb(update.effective_user.id))
+
+async def cmd_cancel(update, context):
+    context.user_data["mode"] = ""
+    await update.effective_message.reply_text("✅ از حالت فعلی خارج شدی.", reply_markup=main_kb(update.effective_user.id))
+
+async def cmd_clear(update, context):
+    db.clear(update.effective_user.id)
+    await update.effective_message.reply_text("🗑 حافظه مکالمه پاک شد.", reply_markup=back_kb())
+
+async def cmd_id(update, context):
+    await update.effective_message.reply_text(f"🆔 شناسه تو: {update.effective_user.id}")
+
+async def cmd_stop(update, context):
+    uid = update.effective_user.id
+    db.x("UPDATE users SET blocked=1 WHERE id=?", (uid,))
+    db.log(uid, "leave", "خروج دستی با /stop")
+    await update.effective_message.reply_text("👋 خارج شدی. هر وقت برگشتی /start بزن.")
+
+async def cmd_support(update, context):
+    await open_support(update, context)
+
+def admin_only(f):
+    async def w(update, context):
+        if update.effective_user.id != ADMIN:
+            await update.effective_message.reply_text("⛔ فقط ادمین.")
+            return
+        await f(update, context)
+    return w
+
+@admin_only
+async def cmd_admin(update, context):
+    await update.effective_message.reply_text("🛠 پنل مدیریت:", reply_markup=admin_kb())
+
+@admin_only
+async def cmd_status(update, context):
+    a = context.args
+    if not a or a[0] not in ("online", "offline"):
+        await update.effective_message.reply_text("فرمت: /status online|offline [یادداشت]")
+        return
+    db.setkv("sup", a[0])
+    db.setkv("sup_note", " ".join(a[1:]))
+    await update.effective_message.reply_text("✅ وضعیت پشتیبانی: " + a[0])
+
+@admin_only
+async def cmd_to(update, context):
+    if len(context.args) < 2:
+        await update.effective_message.reply_text("فرمت: /to شناسه متن")
+        return
+    try:
+        target = int(context.args[0])
+        await context.bot.send_message(target, "📨 پیام از پشتیبانی:\n" + " ".join(context.args[1:]))
+        await update.effective_message.reply_text("✅ ارسال شد.")
+    except Exception as e:
+        await update.effective_message.reply_text(f"⚠️ {str(e)[:150]}")
+
+@admin_only
+async def cmd_close(update, context):
+    if not context.args:
+        await update.effective_message.reply_text("فرمت: /close شناسه")
+        return
+    uid = int(context.args[0])
+    db.ticket_close(uid)
+    await update.effective_message.reply_text("✅ تیکت بسته شد.")
+    try:
+        await context.bot.send_message(uid, "🔚 تیکت پشتیبانی بسته شد. برای پیام جدید /support بزن.")
+    except Exception:
+        pass
+
+@admin_only
+async def cmd_ban(update, context):
+    if not context.args:
+        await update.effective_message.reply_text("فرمت: /ban شناسه")
+        return
+    uid = int(context.args[0])
+    if uid == ADMIN:
+        await update.effective_message.reply_text("نمی‌شود خودت را مسدود کنی!")
+        return
+    db.x("UPDATE users SET banned=1 WHERE id=?", (uid,))
+    db.log(uid, "ban", "مسدودسازی")
+    await update.effective_message.reply_text("🚫 مسدود شد.")
+
+@admin_only
+async def cmd_unban(update, context):
+    if not context.args:
+        await update.effective_message.reply_text("فرمت: /unban شناسه")
+        return
+    db.x("UPDATE users SET banned=0 WHERE id=?", (int(context.args[0]),))
+    db.log(int(context.args[0]), "unban", "آزادسازی")
+    await update.effective_message.reply_text("✅ آزاد شد.")
+
+@admin_only
+async def cmd_whois(update, context):
+    if not context.args:
+        await update.effective_message.reply_text("فرمت: /whois شناسه")
+        return
+    r = db.get(int(context.args[0]))
+    if not r:
+        await update.effective_message.reply_text("کاربر یافت نشد.")
+        return
+    await update.effective_message.reply_text(
+        f"👤 {r['name']} {'@' + r['username'] if r['username'] else ''}\n🆔 {r['id']}\n"
+        f"🟢 عضویت: {fa_time(r['joined'])}\n👁 آخرین بازدید: {fa_time(r['last_seen'])}\n"
+        f"📨 پیام‌ها: {r['total']}\n🚫 مسدود ربات: {'بله' if r['blocked'] else 'خیر'} | بن: {'بله' if r['banned'] else 'خیر'}")
+
+@admin_only
+async def cmd_stats(update, context):
+    await update.effective_message.reply_text(stats_text())
+
+def stats_text():
+    t = today()
+    return (f"📊 آمار {BOT_NAME}\n\n"
+            f"👥 کل کاربران: {db.one('SELECT COUNT(*) FROM users')}\n"
+            f"🟢 فعال امروز: {db.one('SELECT COUNT(*) FROM users WHERE last_seen LIKE ?', (t + '%',))}\n"
+            f"🔴 مسدودکننده‌ها: {db.one('SELECT COUNT(*) FROM users WHERE blocked=1')}\n"
+            f"🚫 بن‌شده‌ها: {db.one('SELECT COUNT(*) FROM users WHERE banned=1')}\n"
+            f"📨 کل پیام‌ها: {db.one('SELECT COALESCE(SUM(total),0) FROM users')}\n"
+            f"🎫 تیکت باز: {db.one('SELECT COUNT(*) FROM tickets WHERE status=\"open\"')}\n"
+            f"🤖 درخواست AI: {db.kv('ai_calls', '0')}\n"
+            f"⚠️ خطاها: {db.one('SELECT COUNT(*) FROM events WHERE kind=\"error\"')}\n"
+            f"⏰ {now_fa()}")
+
+def events_text():
+    fa = {"join": "🟢 ورود", "leave": "🔴 خروج", "back": "🔁 برگشت", "support": "🎫 تیکت",
+          "reply": "📨 پاسخ", "bc": "📣 همگانی", "error": "⚠️ خطا", "ban": "🚫 بن", "unban": "✅ آزاد"}
+    lines = ["📋 گزارش ورود/خروج و رویدادها:\n"]
+    for e in db.events(14):
+        lines.append(f"{fa.get(e['kind'], e['kind'])} | 🆔 {e['uid']} | {fa_time(e['ts'])} | {e['info']}")
+    return "\n".join(lines)
+
+# ---------------- حالت‌های متنی ادمین ----------------
+async def admin_mode(update, context, m, mode):
+    t = (m.text or "").strip()
+    context.user_data["mode"] = ""
+    if mode == "a_bc":
+        if not t:
+            await m.reply_text("متن خالی بود. لغو شد.")
+            return
+        context.user_data["bc"] = t
+        await m.reply_text("📣 پیش‌نمایش پیام همگانی:\n\n" + t[:1000], reply_markup=bc_kb())
+        return
+    if not t.isdigit():
+        await m.reply_text("⚠️ باید شناسه عددی یا عدد بفرستی.")
+        return
+    uid = int(t)
+    if mode == "a_ban":
+        if uid == ADMIN:
+            await m.reply_text("نمی‌شود خودت را مسدود کنی!")
+            return
+        db.x("UPDATE users SET banned=1 WHERE id=?", (uid,))
+        db.log(uid, "ban", "مسدودسازی")
+        await m.reply_text(f"🚫 {uid} مسدود شد.")
+    elif mode == "a_unban":
+        db.x("UPDATE users SET banned=0 WHERE id=?", (uid,))
+        db.log(uid, "unban", "آزادسازی")
+        await m.reply_text(f"✅ {uid} آزاد شد.")
+    elif mode == "a_whois":
+        context.args = [t]
+        await cmd_whois(update, context)
+    elif mode == "a_limit":
+        db.setkv("limit", t)
+        await m.reply_text(f"✅ سقف روزانه: {t}")
+
+async def do_broadcast(context, text, chat_id):
+    ids = [r["id"] for r in db.rows("SELECT id FROM users WHERE blocked=0 AND banned=0")]
+    ok = fail = 0
+    for uid in ids:
+        try:
+            await context.bot.send_message(uid, "📣 پیام همگانی:\n\n" + text)
+            ok += 1
+        except RetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+            try:
+                await context.bot.send_message(uid, text)
+                ok += 1
+            except Exception:
+                fail += 1
+        except Forbidden:
+            db.x("UPDATE users SET blocked=1 WHERE id=?", (uid,))
+            db.log(uid, "leave", "مسدود هنگام همگانی")
+            fail += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.12)   # سبک برای سرور ضعیف
+    db.log(ADMIN, "bc", f"موفق {ok} ناموفق {fail}")
+    await context.bot.send_message(chat_id, f"📣 پایان همگانی:\n✅ موفق: {ok}\n❌ ناموفق: {fail}")
+
+# ---------------- دکمه‌ها ----------------
+async def on_callback(update, context):
+    q = update.callback_query
+    try:
+        await q.answer()
+    except Exception:
+        pass
+    d = q.data
+    uid = update.effective_user.id
+    db.upsert(update.effective_user)
+
+    if d == "m:main":
+        context.user_data["mode"] = ""
+        await q.edit_message_text("📋 منوی اصلی:", reply_markup=main_kb(uid))
+    elif d == "m:chat":
+        context.user_data["mode"] = ""
+        await q.edit_message_text("💬 سؤالت را بنویس؛ همین‌طوری پیام بده جواب می‌گیری.", reply_markup=back_kb())
+    elif d == "m:support":
+        await q.edit_message_text("🆘 در حال اتصال به پشتیبانی...")
+        await open_support(update, context)
+    elif d == "sup:close":
+        context.user_data["mode"] = ""
+        db.ticket_close(uid)
+        await q.edit_message_text("🔚 گفت‌وگو با پشتیبانی پایان یافت.", reply_markup=main_kb(uid))
+    elif d == "m:mem":
+        n = db.one("SELECT COUNT(*) FROM msgs WHERE uid=?", (uid,))
+        await q.edit_message_text(f"🧠 حافظه مکالمه: {n} پیام",
+                                  reply_markup=kb([[("🗑 پاک‌کردن", "mem:clear")], [("🔙 منو", "m:main")]]))
+    elif d == "mem:clear":
+        db.clear(uid)
+        await q.edit_message_text("🗑 حافظه پاک شد.", reply_markup=back_kb())
+    elif d == "m:help":
+        await q.edit_message_text("📖 هر متنی بفرستی جواب می‌گیری؛ عکس/ویس هم بفرستی تحلیل یا به پشتیبانی می‌رود.\n/support پشتیبانی | /clear حافظه | /stop خروج", reply_markup=back_kb())
+    elif d == "ask:sup":
+        mid = context.user_data.get("last_mid")
+        if not mid:
+            await q.edit_message_text("پیامی برای ارسال نیست.", reply_markup=back_kb())
+            return
+        db.ticket_open(uid)
+        await context.bot.send_message(ADMIN, f"🎫 ارجاع به پشتیبانی از 🆔 {uid} ({update.effective_user.first_name}) — ریپلای کن:")
+        cp = await context.bot.copy_message(ADMIN, uid, mid)
+        db.map_set(cp.message_id, uid)
+        db.log(uid, "support", "ارجاع پیام")
+        await q.edit_message_text("📨 به پشتیبانی ارسال شد؛ جواب را همین‌جا می‌گیری.", reply_markup=support_kb())
+        context.user_data["mode"] = "support"
+    elif d == "m:admin" and uid == ADMIN:
+        await q.edit_message_text("🛠 پنل مدیریت:", reply_markup=admin_kb())
+    elif d.startswith("a:") and uid == ADMIN:
+        k = d[2:]
+        if k == "stats":
+            await q.edit_message_text(stats_text(), reply_markup=admin_kb())
+        elif k == "users":
+            lines = ["👥 کاربران اخیر:\n"]
+            for r in db.rows("SELECT * FROM users ORDER BY last_seen DESC LIMIT 10"):
+                lines.append(f"{'🔴' if r['blocked'] else '🟢'} {r['name']} | 🆔 {r['id']} | {fa_time(r['last_seen'])}")
+            await q.edit_message_text("\n".join(lines), reply_markup=admin_kb())
+        elif k == "events":
+            await q.edit_message_text(events_text(), reply_markup=admin_kb())
+        elif k == "tickets":
+            ts = db.tickets_open()
+            lines = ["🎫 تیکت‌های باز:\n"] + [f"🆔 {t['uid']} | آخرین: {fa_time(t['last'])} | بستن: /close {t['uid']}" for t in ts]
+            await q.edit_message_text("\n".join(lines) if ts else "تیکت بازی نیست.", reply_markup=admin_kb())
+        elif k == "status":
+            db.setkv("sup", "offline" if db.kv("sup", "online") == "online" else "online")
+            await q.edit_message_text("🛠 پنل مدیریت:", reply_markup=admin_kb())
+        elif k == "nj":
+            db.setkv("nj", "0" if db.kv("nj", "1") == "1" else "1")
+            await q.edit_message_text("🛠 پنل مدیریت:", reply_markup=admin_kb())
+        elif k in ("bc", "ban", "unban", "whois", "limit"):
+            context.user_data["mode"] = "a_" + k
+            txt = {"bc": "📣 متن پیام همگانی را بفرست:", "ban": "🚫 شناسه کاربر برای مسدودسازی:",
+                   "unban": "✅ شناسه کاربر برای آزادسازی:", "whois": "🔎 شناسه کاربر:",
+                   "limit": "⚙️ عدد سقف روزانه را بفرست:"}[k]
+            await q.edit_message_text(txt, reply_markup=back_kb())
+    elif d == "bc:yes" and uid == ADMIN:
+        text = context.user_data.pop("bc", None)
+        if not text:
+            await q.edit_message_text("متنی نبود.")
+            return
+        if context.bot_data.get("bc_busy"):
+            await q.edit_message_text("⏳ همگانی قبلی در حال اجراست.")
+            return
+        context.bot_data["bc_busy"] = True
+        await q.edit_message_text("📣 ارسال شروع شد...")
+        async def run():
+            try:
+                await do_broadcast(context, text, uid)
+            finally:
+                context.bot_data["bc_busy"] = False
+        context.application.create_task(run())
+    elif d == "bc:no" and uid == ADMIN:
+        context.user_data.pop("bc", None)
+        await q.edit_message_text("❌ لغو شد.", reply_markup=admin_kb())
+
+async def cmd_unknown(update, context):
+    await update.effective_message.reply_text("🤔 این دستور را نمی‌شناسم. /help را ببین.", reply_markup=back_kb())
+
+# ---------------- خطا / راه‌اندازی ----------------
+async def on_error(update, context):
+    logging.exception("خطا", exc_info=context.error)
+    db.log(update.effective_user.id if update and update.effective_user else 0,
+           "error", str(context.error)[:200])
+    if update and update.effective_message:
+        try:
+            await update.effective_message.reply_text("⚠️ یک خطای داخلی رخ داد؛ ثبت شد.")
+        except Exception:
+            pass
+
+async def post_init(app):
+    global HTTP
+    HTTP = httpx.AsyncClient(timeout=60)
+    await app.bot.set_my_commands([
+        BotCommand("start", "منوی اصلی"), BotCommand("support", "پشتیبانی"),
+        BotCommand("help", "راهنما"), BotCommand("clear", "پاک‌کردن حافظه"),
+        BotCommand("id", "شناسه من"), BotCommand("stop", "خروج"), BotCommand("admin", "پنل مدیریت")])
+    port = int(os.getenv("PORT", "0"))
+    if port:
+        async def health(r, w):
+            await r.read(1024)
+            w.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+            await w.drain()
+            w.close()
+        app.bot_data["health"] = await asyncio.start_server(health, "0.0.0.0", port)
+    await notify_admin(app, f"🤖 {BOT_NAME} روشن شد.\n🧠 AI: {'فعال' if AI_KEY else 'آفلاین (ارجاع به پشتیبانی)'}\n⏰ {now_fa()}")
+
+async def post_shutdown(app):
+    if HTTP:
+        await HTTP.aclose()
+
+def main():
+    app = (Application.builder().token(TOKEN).concurrent_updates(8)
+           .post_init(post_init).post_shutdown(post_shutdown).build())
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("menu", cmd_menu))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("clear", cmd_clear))
+    app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("stop", cmd_stop))
+    app.add_handler(CommandHandler("support", cmd_support))
+    app.add_handler(CommandHandler("admin", cmd_admin))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("to", cmd_to))
+    app.add_handler(CommandHandler("close", cmd_close))
+    app.add_handler(CommandHandler("ban", cmd_ban))
+    app.add_handler(CommandHandler("unban", cmd_unban))
+    app.add_handler(CommandHandler("whois", cmd_whois))
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(ChatMemberHandler(on_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND & ~filters.StatusUpdate.ALL, on_message))
+    app.add_handler(MessageHandler(filters.COMMAND, cmd_unknown))
+    app.add_error_handler(on_error)
+    logging.info("🤖 %s در حال اجراست...", BOT_NAME)
+    app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY, Update.MY_CHAT_MEMBER],
+                    drop_pending_updates=True)
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
