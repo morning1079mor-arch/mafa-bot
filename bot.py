@@ -2482,6 +2482,7 @@ async def tool_water(update, context, text):
     except Exception:
         await update.effective_message.reply_text("فرمت: /water 70")# ============================================================
 # PART 4 — SUPPORT / DESK / ECONOMY / DISPATCH / CHECKER / MENUS / ROUTER / ADMIN
+# (نسخه اصلاح‌شده: stats_text بدون بک‌اسلش در f-string)
 # ============================================================
 HELP_FULL = (
     f"📖 راهنمای {BOT_NAME} {BOT_VERSION}\n"
@@ -2586,16 +2587,24 @@ def admin_kb():
 
 def stats_text():
     t = today()
+    n_users = db.one("SELECT COUNT(*) FROM users")
+    n_active = db.one("SELECT COUNT(*) FROM users WHERE last_seen LIKE ?", (t + "%",))
+    n_block = db.one("SELECT COUNT(*) FROM users WHERE blocked=1")
+    n_ban = db.one("SELECT COUNT(*) FROM users WHERE banned=1")
+    n_msgs = db.one("SELECT COALESCE(SUM(msgs),0) FROM users")
+    n_open = db.one("SELECT COUNT(*) FROM tickets WHERE status='open'")
+    rate = db.one("SELECT ROUND(AVG(rating),2) FROM tickets WHERE rating>0") or "—"
+    n_err = db.one("SELECT COUNT(*) FROM events WHERE kind='error'")
     return (
         f"📊 آمار {BOT_NAME} {BOT_VERSION}\n"
-        f"👥 کاربران: {db.one('SELECT COUNT(*) FROM users')}\n"
-        f"🟢 فعال امروز: {db.one('SELECT COUNT(*) FROM users WHERE last_seen LIKE ?', (t + '%',))}\n"
-        f"🔴 مسدود: {db.one('SELECT COUNT(*) FROM users WHERE blocked=1')} | 🚫 بن: {db.one('SELECT COUNT(*) FROM users WHERE banned=1')}\n"
-        f"📨 پیام‌ها: {db.one('SELECT COALESCE(SUM(msgs),0) FROM users')}\n"
-        f"🎫 تیکت باز: {db.one(\"SELECT COUNT(*) FROM tickets WHERE status='open'\")}\n"
-        f"⭐ رضایت: {db.one('SELECT ROUND(AVG(rating),2) FROM tickets WHERE rating>0') or '—'}\n"
+        f"👥 کاربران: {n_users}\n"
+        f"🟢 فعال امروز: {n_active}\n"
+        f"🔴 مسدود: {n_block} | 🚫 بن: {n_ban}\n"
+        f"📨 پیام‌ها: {n_msgs}\n"
+        f"🎫 تیکت باز: {n_open}\n"
+        f"⭐ رضایت: {rate}\n"
         f"🤖 AI: {db.kv('ai_calls','0')} | 🎨 عکس: {db.kv('img_calls','0')} | 🎞 GIF: {db.kv('gif_calls','0')}\n"
-        f"⚠️ خطا: {db.one(\"SELECT COUNT(*) FROM events WHERE kind='error'\")}\n"
+        f"⚠️ خطا: {n_err}\n"
         f"⏱ آپ‌تایم: {uptime_text()}\n⏰ {now_fa()}"
     )
 
@@ -2632,7 +2641,7 @@ def offline_answer(t):
     if re.search(r"بای|خداحافظ", s):
         return "👋 به امید دیدار!"
     if re.search(r"سازنده|developer", s):
-        return "سازنده‌ام یک توسعه‌دهنده مستقل است 👨‍"
+        return "سازنده‌ام یک توسعه‌دهنده مستقل است 👨‍💻"
     if re.search(r"نوروز", s):
         n = datetime.now(TEHRAN).date()
         jy, _, _ = to_jalali(n.year, n.month, n.day)
@@ -2759,7 +2768,7 @@ async def desk_habit_check(update, context, hid):
 
 async def desk_remind(update, context, text=None):
     if not text:
-        set_mode(context, "remind"); await update.effective_message.reply_text("⏰ مثال:\n10m متن\n14:30 متن\n1405/10/05 12:00 متن", reply_markup=back_kb()); return
+        set_mode(context, "remind"); await update.effective_message.reply_text("⏰ مثال:\n10m متن\n14:30 متن\n1405-10-05 12:00 متن", reply_markup=back_kb()); return
     p = parse_when(text)
     if not p:
         await update.effective_message.reply_text("⚠️ فرمت نفهمیدم."); return
@@ -2775,7 +2784,7 @@ async def desk_reminds(update, context):
 
 async def desk_capsule(update, context, text=None):
     if not text:
-        set_mode(context, "capsule"); await update.effective_message.reply_text("💌 نامه به آینده:\n1405/12/29 12:00 متن", reply_markup=back_kb()); return
+        set_mode(context, "capsule"); await update.effective_message.reply_text("💌 نامه به آینده:\n1405-12-29 12:00 متن", reply_markup=back_kb()); return
     p = parse_when(text)
     if not p or p[0] < time.time() + 3600:
         await update.effective_message.reply_text("⚠️ حداقل ۱ ساعت بعد."); return
@@ -2809,7 +2818,6 @@ async def eco_buy(update, context, item):
     if r["coins"] < cost:
         await update.effective_message.reply_text("💰 کافی نیست!", reply_markup=back_kb()); return
     if item == "title":
-        # کسر سکه هنگام ثبت نهایی لقب در handle_mode_text انجام می‌شود (رفع باگ لقب رایگان)
         set_mode(context, "shop_title"); await update.effective_message.reply_text("🏷 لقبت را بفرست (۲۴ کاراکتر):", reply_markup=back_kb()); return
     db.x("UPDATE users SET coins=coins-? WHERE id=?", (cost, uid))
     if item == "boost":
@@ -2897,7 +2905,7 @@ async def handle_mode_text(update, context, mode, text):
         await ai_magic_flow(update, context, mode[3:], text); return True
     return False
 
-# ---------------- checker loop (یادآور + صبحگاهی + پاک‌سازی خودکار) ----------------
+# ---------------- checker loop ----------------
 async def checker_loop(app):
     last_purge = 0.0
     while True:
@@ -2924,7 +2932,7 @@ async def checker_loop(app):
                         except Exception:
                             pass
                     await asyncio.sleep(0.12)
-            if now - last_purge > 600:  # هر ۱۰ دقیقه: کش رسانه + سقف ذخیره‌سازی
+            if now - last_purge > 600:
                 last_purge = now
                 cleanup_media_cache()
                 freed = purge_storage()
@@ -3102,7 +3110,7 @@ async def on_message(update, context):
             clear_mode(context)
             await gif_photo_flow(update, context, data)
             return
-        cache_media(context, "last_img", data, "jpg", uid=uid)  # روی دیسک، نه RAM
+        cache_media(context, "last_img", data, "jpg", uid=uid)
         context.user_data["last_prompt"] = m.caption or ""
         if AI_API_KEY:
             try:
