@@ -58,24 +58,21 @@ except Exception:
 # ============================================================
 
 BOT_NAME = os.getenv("BOT_NAME", "MAFA BOT")
-BOT_VERSION = "ULTRA-6-RAMSAFE"
+BOT_VERSION = "ULTRA-5"
 BOT_USERNAME_CACHE = ""
 
-# محل تنظیم توکن: پنل BotBarn > Environment Variables
-# Name: TELEGRAM_BOT_TOKEN | Value: توکن جدید BotFather را در پنل وارد کن، نه داخل این فایل.
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9148164338:AAEBZS7ysGiMnl5v6LtXgeeU5TnQ4Nf7SDs").strip()
+TOKEN = os.getenv(
+    "TELEGRAM_BOT_TOKEN",
+    "9148164338:AAEBZS7ysGiMnl5v6LtXgeeU5TnQ4Nf7SDs",
+)
 
-# شناسه مالک فقط از Environment خوانده می‌شود تا داخل سورس عمومی نباشد.
-# در پنل BotBarn متغیر ADMIN_ID را با شناسه عددی خودت تنظیم کن.
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-# شناسه یا نام کاربری مالک هرگز در منو و پیام‌های عمومی نمایش داده نمی‌شود.
-ADMIN_PUBLIC = "8356098018"
+ADMIN_ID = int(os.getenv("ADMIN_ID", "8356098018"))
+# آیدی/یوزرنیم ادمین به کاربر عادی نمایش داده نمی‌شود.
+ADMIN_PUBLIC = ""
 
 DB_PATH = os.getenv("DB_PATH", "mafa_ultra.db")
 
-AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
-POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
-POLLINATIONS_TEXT_MODEL = os.getenv("POLLINATIONS_TEXT_MODEL", "openai/gpt-4o-mini")
+AI_API_KEY = os.getenv("AI_API_KEY", "")
 AI_BASE_URL = os.getenv("AI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
 AI_MODEL = os.getenv("CHAT_MODEL", "gpt-4o-mini")
 VISION_MODEL = os.getenv("VISION_MODEL", AI_MODEL)
@@ -91,26 +88,16 @@ REPLICATE_VIDEO_VERSION = os.getenv("REPLICATE_VIDEO_VERSION", "")
 POLL_TEXT = "https://text.pollinations.ai/"
 POLL_IMAGE = "https://image.pollinations.ai/prompt/"
 
-DAILY_LIMIT = max(1, int(os.getenv("DAILY_LIMIT", "120")))
-COOLDOWN_SECONDS = max(0.5, float(os.getenv("COOLDOWN_SECONDS", "1.0")))
-# مناسب پلن‌های کم‌حافظه: سقف concurrency عمداً محدود است.
-MAX_CONCURRENCY = max(1, min(3, int(os.getenv("MAX_CONCURRENCY", "2"))))
-MAX_FILE_MB = max(1, min(25, int(os.getenv("MAX_FILE_MB", "12"))))
-MAX_IMAGE_MB = max(1, min(10, int(os.getenv("MAX_IMAGE_MB", "8"))))
-MAX_AUDIO_MB = max(1, min(10, int(os.getenv("MAX_AUDIO_MB", "8"))))
-HISTORY_LIMIT = max(4, min(12, int(os.getenv("HISTORY_LIMIT", "10"))))
-MEDIA_CACHE_TTL = max(300, int(os.getenv("MEDIA_CACHE_TTL", "1200")))
-MEDIA_CACHE_DIR = os.path.abspath(os.getenv("MEDIA_CACHE_DIR", os.path.join(tempfile.gettempdir(), "mafa_bot_media")))
-POLL_IMAGE_INTERVAL = max(45, int(os.getenv("POLL_IMAGE_INTERVAL", "46")))
+DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "120"))
+COOLDOWN_SECONDS = float(os.getenv("COOLDOWN_SECONDS", "0.8"))
+MAX_CONCURRENCY = int(os.getenv("MAX_CONCURRENCY", "8"))
+MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "25"))
+HISTORY_LIMIT = int(os.getenv("HISTORY_LIMIT", "14"))
 
 TEHRAN = timezone(timedelta(hours=3, minutes=30))
 START_TS = time.time()
 SEM = asyncio.Semaphore(MAX_CONCURRENCY)
 HTTP: httpx.AsyncClient | None = None
-MEDIA_ACTIVE = 0
-MAX_MEDIA_ACTIVE = 1
-_IMAGE_HTTP_LOCK = asyncio.Lock()
-_LAST_CLASSIC_IMAGE_REQUEST = 0.0
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -228,14 +215,6 @@ FA_DIG = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "012345678901
 
 def norm(t: str) -> str:
     return (t or "").translate(FA_DIG)
-
-
-def normalize_fa(t: str) -> str:
-    """نرمال‌سازی سبک فارسی بدون تغییر معنی یا حذف نیم‌فاصله."""
-    t = norm(t).translate(str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "ۀ": "ه", "ة": "ه"}))
-    t = re.sub(r"[\u200e\u200f\u202a-\u202e]", "", t)
-    t = re.sub(r"[\t ]+", " ", t)
-    return t.strip()
 
 
 def is_fa(t: str) -> bool:
@@ -392,11 +371,6 @@ class DB:
             """
         )
         self.c.execute("PRAGMA journal_mode=WAL")
-        self.c.execute("PRAGMA synchronous=NORMAL")
-        self.c.execute("PRAGMA busy_timeout=5000")
-        self.c.execute("PRAGMA cache_size=-1024")
-        self.c.execute("PRAGMA temp_store=FILE")
-        self.c.execute("PRAGMA wal_autocheckpoint=500")
         self.c.commit()
 
     def x(self, q, a=()):
@@ -547,13 +521,6 @@ class DB:
     def get_map(self, mid):
         r = self.c.execute("SELECT uid,tid FROM rmap WHERE mid=?", (mid,)).fetchone()
         return dict(r) if r else None
-
-    def close(self):
-        try:
-            self.c.commit()
-            self.c.close()
-        except Exception:
-            pass
 
 
 db = DB(DB_PATH)
@@ -758,101 +725,6 @@ def get_mode(context):
     return context.user_data.get("mode", "")
 
 
-def _safe_unlink(path):
-    try:
-        if path and os.path.isfile(path):
-            os.remove(path)
-    except OSError:
-        pass
-
-
-def cache_media(context, key, data: bytes, suffix="bin"):
-    """فایل رسانه را روی دیسک موقت نگه می‌دارد؛ بایت‌های بزرگ در user_data نمی‌مانند."""
-    if not isinstance(data, (bytes, bytearray)) or not data:
-        raise RuntimeError("رسانه خالی است")
-    if len(data) > 16 * 1024 * 1024:
-        raise RuntimeError("حجم رسانه برای حافظه موقت زیاد است")
-    os.makedirs(MEDIA_CACHE_DIR, exist_ok=True)
-    old = context.user_data.pop(f"{key}_path", None)
-    context.user_data.pop(f"{key}_ts", None)
-    _safe_unlink(old)
-    uid = getattr(getattr(context, "_user", None), "id", None)
-    if uid is None:
-        uid = context.user_data.get("uid", "u")
-    name = f"mafa_{uid}_{key}_{secrets.token_hex(5)}.{suffix}"
-    path = os.path.join(MEDIA_CACHE_DIR, name)
-    with open(path, "wb") as f:
-        f.write(data)
-    context.user_data[f"{key}_path"] = path
-    context.user_data[f"{key}_ts"] = time.time()
-    return path
-
-
-def load_cached_media(context, key):
-    path = context.user_data.get(f"{key}_path")
-    ts = float(context.user_data.get(f"{key}_ts", 0) or 0)
-    if not path or time.time() - ts > MEDIA_CACHE_TTL:
-        _safe_unlink(path)
-        context.user_data.pop(f"{key}_path", None)
-        context.user_data.pop(f"{key}_ts", None)
-        return None
-    try:
-        full = os.path.abspath(path)
-        if os.path.commonpath([MEDIA_CACHE_DIR, full]) != MEDIA_CACHE_DIR:
-            return None
-        if os.path.getsize(full) > 16 * 1024 * 1024:
-            raise RuntimeError("cached media too large")
-        with open(full, "rb") as f:
-            return f.read()
-    except (OSError, ValueError, RuntimeError):
-        _safe_unlink(path)
-        context.user_data.pop(f"{key}_path", None)
-        context.user_data.pop(f"{key}_ts", None)
-        return None
-
-
-def cleanup_media_cache():
-    """پاک‌سازی فایل‌های رسانه قدیمی، از جمله فایل‌های باقی‌مانده از اجرای قبل."""
-    try:
-        os.makedirs(MEDIA_CACHE_DIR, exist_ok=True)
-        cutoff = time.time() - MEDIA_CACHE_TTL
-        with os.scandir(MEDIA_CACHE_DIR) as entries:
-            for entry in entries:
-                if entry.is_file() and entry.name.startswith("mafa_"):
-                    try:
-                        if entry.stat().st_mtime < cutoff:
-                            os.remove(entry.path)
-                    except OSError:
-                        pass
-    except OSError:
-        logging.warning("media cache cleanup failed")
-
-
-async def begin_media_job(message):
-    global MEDIA_ACTIVE
-    if MEDIA_ACTIVE >= MAX_MEDIA_ACTIVE:
-        try:
-            await message.reply_text("⏳ یک پردازش تصویر/رسانه در حال انجام است. برای جلوگیری از فشار به سرور، بعد از پایان آن دوباره امتحان کن.")
-        except Exception:
-            pass
-        return False
-    MEDIA_ACTIVE += 1
-    return True
-
-
-def end_media_job():
-    global MEDIA_ACTIVE
-    MEDIA_ACTIVE = max(0, MEDIA_ACTIVE - 1)
-
-
-async def safe_callback_answer(q, *args, **kwargs):
-    """پاسخ به callback تلگرام؛ خطای callback منقضی‌شده را بی‌خطر مدیریت می‌کند."""
-    try:
-        await q.answer(*args, **kwargs)
-    except Exception:
-        pass
-
-
 def ffmpeg_ok():
     return shutil.which("ffmpeg") is not None
 
@@ -884,13 +756,9 @@ async def ffmpeg_convert(data: bytes, in_ext: str, out_ext: str, args: list, tim
 
 async def tg_bytes(file, max_mb=None):
     max_mb = max_mb or MAX_FILE_MB
-    max_bytes = max_mb * 1024 * 1024
-    if file.file_size and file.file_size > max_bytes:
+    if file.file_size and file.file_size > max_mb * 1024 * 1024:
         raise RuntimeError(f"فایل بزرگ‌تر از {max_mb}MB است")
-    data = bytes(await file.download_as_bytearray())
-    if len(data) > max_bytes:
-        raise RuntimeError(f"فایل بزرگ‌تر از {max_mb}MB است")
-    return data
+    return bytes(await file.download_as_bytearray())
 
 
 WELCOME_DEFAULT = (
@@ -919,7 +787,8 @@ HELP_SHORT = (
     "/games بازی‌ها\n"
     "/id شناسه تو\n\n"
     "نکته: لازم نیست دستور بلد باشی؛ فقط حرف بزن."
-)# ==================================================# PART 2 — AI / IMAGE / GIF / STICKER / VOICE ENGINE
+)# ============================================================
+# PART 2 — AI / IMAGE / GIF / STICKER / VOICE ENGINE
 # ============================================================
 
 PERSONAS = {
@@ -993,9 +862,8 @@ def _http():
 # ---------------- AI TEXT ----------------
 
 async def ai_raw(msgs, max_tokens=1400, model=None, temperature=0.7):
-    """واسط هوش با سقف توکن، اتصال محدود و عدم انتقال پنهانی داده بین ارائه‌دهنده‌ها."""
+    """موتور هوش: اول کلید اختصاصی، بعد موتور رایگان بدون کلید."""
     h = _http()
-    max_tokens = max(64, min(int(max_tokens), 1800))
     async with SEM:
         if AI_API_KEY:
             payload = {
@@ -1005,138 +873,82 @@ async def ai_raw(msgs, max_tokens=1400, model=None, temperature=0.7):
                 "temperature": temperature,
             }
             try:
-                r = await h.post(
-                    AI_BASE_URL + "/chat/completions",
-                    headers={"Authorization": "Bearer " + AI_API_KEY},
-                    json=payload,
-                    timeout=60,
-                )
-                if r.status_code == 400 and "max_tokens" in r.text and "max_completion_tokens" not in payload:
-                    payload["max_completion_tokens"] = payload.pop("max_tokens")
+                for _ in range(2):
                     r = await h.post(
                         AI_BASE_URL + "/chat/completions",
                         headers={"Authorization": "Bearer " + AI_API_KEY},
                         json=payload,
-                        timeout=60,
+                        timeout=90,
                     )
-                r.raise_for_status()
-                j = r.json()
-                result = (j.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-                if not result:
-                    raise RuntimeError("پاسخ خالی از سرویس هوش")
-                db.bump("ai_calls")
-                return result
-            except Exception as e:
-                # اگر کاربر کلید اختصاصی داده، متن خصوصی او را بی‌اجازه به سرویس دیگری نفرست.
-                raise RuntimeError(f"سرویس هوش اختصاصی پاسخ نداد: {str(e)[:160]}") from e
+                    if r.status_code == 400 and "max_tokens" in r.text and "max_completion_tokens" not in payload:
+                        payload["max_completion_tokens"] = payload.pop("max_tokens")
+                        continue
+                    break
+                if r.status_code == 200:
+                    j = r.json()
+                    db.bump("ai_calls")
+                    return (j["choices"][0]["message"].get("content") or "").strip()
+            except Exception:
+                pass
 
-        if POLLINATIONS_API_KEY:
-            payload = {
-                "model": model or POLLINATIONS_TEXT_MODEL,
-                "messages": msgs,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-            }
-            try:
-                r = await h.post(
-                    "https://gen.pollinations.ai/v1/chat/completions",
-                    headers={"Authorization": "Bearer " + POLLINATIONS_API_KEY},
-                    json=payload,
-                    timeout=75,
-                )
-                r.raise_for_status()
-                j = r.json()
-                result = (j.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-                if not result:
-                    raise RuntimeError("پاسخ خالی از Pollinations")
-                db.bump("ai_calls")
-                return result
-            except Exception as e:
-                raise RuntimeError(f"سرویس Pollinations پاسخ نداد: {str(e)[:160]}") from e
-
-        # مسیر قدیمی رایگان حفظ شده؛ ممکن است سرویس عمومی محدودیت یا قطعی داشته باشد.
         last_err = None
         for attempt in range(2):
             try:
-                r = await h.post(POLL_TEXT, json={"messages": msgs, "model": "openai"}, timeout=75)
-                r.raise_for_status()
-                txt = r.text.strip()
-                try:
-                    j = r.json()
-                    if isinstance(j, dict) and "choices" in j:
-                        txt = (j["choices"][0]["message"].get("content") or "").strip()
-                    elif isinstance(j, str):
-                        txt = j.strip()
-                except Exception:
-                    pass
-                if txt:
+                r = await h.post(POLL_TEXT, json={"messages": msgs, "model": "openai"}, timeout=120)
+                if r.status_code == 200:
                     db.bump("ai_calls")
+                    txt = r.text.strip()
+                    try:
+                        j = r.json()
+                        if isinstance(j, dict) and "choices" in j:
+                            return (j["choices"][0]["message"].get("content") or "").strip()
+                        if isinstance(j, str):
+                            return j.strip()
+                    except Exception:
+                        pass
                     return txt
-                last_err = RuntimeError("پاسخ خالی از سرویس رایگان")
+                last_err = RuntimeError(f"text {r.status_code}")
             except Exception as e:
                 last_err = e
-            if attempt == 0:
-                await asyncio.sleep(1.0)
+            await asyncio.sleep(1.5 + attempt)
 
         try:
-            sys_text = "\n".join(m["content"] for m in msgs if m.get("role") == "system" and isinstance(m.get("content"), str))
-            usr_text = "\n".join(m["content"] for m in msgs if m.get("role") == "user" and isinstance(m.get("content"), str))
-            prompt = (sys_text + "\n\n" + usr_text).strip()
-            r = await h.get(POLL_TEXT + up.quote(prompt[:1200], safe=""), params={"model": "openai"}, timeout=75)
+            sys = "\n".join(m["content"] for m in msgs if m.get("role") == "system" and isinstance(m.get("content"), str))
+            usr = "\n".join(m["content"] for m in msgs if m.get("role") == "user" and isinstance(m.get("content"), str))
+            prompt = (sys + "\n\n" + usr).strip()
+            r = await h.get(POLL_TEXT + up.quote(prompt[:1500], safe=""), params={"model": "openai"}, timeout=120)
             r.raise_for_status()
             db.bump("ai_calls")
             return r.text.strip()
-        except Exception as e:
-            raise RuntimeError("موتور هوش رایگان فعلاً پاسخ نداد") from (last_err or e)
+        except Exception:
+            raise last_err or RuntimeError("موتور هوش پاسخ نداد")
 
 
 async def ai_chat(uid, text, persona=None):
     persona = persona or db.pref(uid, "persona", "default")
-    clean_text = normalize_fa(text)
     sys = (
         f"تو {BOT_NAME} هستی. "
         + PERSONAS.get(persona, PERSONAS["default"])[1]
-        + " کاربر ممکن است فارسی محاوره‌ای، غلط املایی، اعداد فارسی، نیم‌فاصله یا جمله ناقص بنویسد؛ اول منظور احتمالی را از بافت مکالمه بفهم. "
-        + "اگر منظور روشن است مستقیم و طبیعی جواب بده و غلط‌ها را به رخ نکش. اگر دو برداشت متفاوت و مهم وجود دارد فقط یک سؤال روشن‌کننده بپرس. "
-        + "پاسخ‌ها دقیق، کاربردی، خوش‌خوان و به زبان خود کاربر باشند؛ از تکرار بی‌دلیل و ادعای اطلاعات ساختگی پرهیز کن. "
-        + "برای درخواست کدنویسی راه‌حل کامل و اجراپذیر بده و کد را در بلوک Markdown بگذار. اگر مطمئن نیستی صادقانه بگو."
+        + " به زبان کاربر جواب بده. دقیق، کامل و روان. کد را در بلوک کد مارک‌داون بگذار. اگر مطمئن نیستی صادقانه بگو."
     )
     hist = db.history(uid, HISTORY_LIMIT)
-    msgs = [{"role": "system", "content": sys}] + hist + [{"role": "user", "content": clean_text[:5000]}]
-    out = await ai_raw(msgs, 1400)
-    db.add_msg(uid, "user", clean_text[:5000])
-    db.add_msg(uid, "assistant", out[:6000])
+    msgs = [{"role": "system", "content": sys}] + hist + [{"role": "user", "content": text}]
+    out = await ai_raw(msgs, 1600)
+    db.add_msg(uid, "user", text)
+    db.add_msg(uid, "assistant", out)
     return out
 
 
-def optimize_image_bytes(data: bytes, max_side=1280, quality=80):
-    """تبدیل تصویر به JPEG سبک برای Vision و cache؛ در نبود Pillow، اصل فایل حفظ می‌شود."""
-    if not HAS_PIL:
-        return data
-    try:
-        with Image.open(io.BytesIO(data)) as original:
-            im = original.convert("RGB")
-            im.thumbnail((max_side, max_side), Image.LANCZOS)
-            buf = io.BytesIO()
-            im.save(buf, format="JPEG", quality=quality, optimize=True, progressive=True)
-            out = buf.getvalue()
-            return out if out else data
-    except Exception:
-        return data
-
-
 async def ai_vision(uid, data, caption=""):
-    # کوچک‌سازی در thread جدا تا Decode تصویر رویدادهای تلگرام را مسدود نکند.
-    small = await asyncio.to_thread(optimize_image_bytes, data, 1280, 78)
-    b64 = base64.b64encode(small).decode("ascii")
+    b64 = base64.b64encode(data).decode()
     msgs = [{
         "role": "user",
         "content": [
-            {"type": "text", "text": normalize_fa(caption) or "این تصویر را دقیق و مرحله‌به‌مرحله به فارسی توصیف و تحلیل کن."},
+            {"type": "text", "text": caption or "این تصویر را کامل و دقیق به فارسی تحلیل کن."},
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
         ],
     }]
-    return await ai_raw(msgs, 1000, model=VISION_MODEL)
+    return await ai_raw(msgs, 1200, model=VISION_MODEL)
 
 
 async def ai_stt(data, fname, mime):
@@ -1251,26 +1063,18 @@ async def escalate_to_support(update, context, reason=""):
 # ---------------- IMAGE ENGINE ----------------
 
 async def en_prompt(prompt):
-    """بهبود و ترجمه‌ی پرامپت بدون عوض‌کردن سوژه یا خواسته‌ی اصلی کاربر."""
-    prompt = normalize_fa(prompt)
-    if not prompt:
-        raise RuntimeError("توضیح تصویر خالی است")
+    if not is_fa(prompt):
+        return prompt
     try:
         return await ai_raw(
             [
-                {"role": "system", "content": (
-                    "You are an expert visual prompt editor. Convert the user's request into one clear, rich English image prompt. "
-                    "Preserve the exact subject, identity cues, requested objects, scene, mood, and all explicit constraints. "
-                    "Improve composition, camera framing, lighting, materials, color harmony, depth, and visual coherence. "
-                    "Do not add unrelated objects, text, logos, characters, or claims. Output only the final prompt, no explanation."
-                )},
-                {"role": "user", "content": prompt[:1800]},
+                {"role": "system", "content": "Translate this image prompt to English. Keep style, lighting, camera keywords. Output ONLY the prompt."},
+                {"role": "user", "content": prompt},
             ],
-            300,
-            temperature=0.25,
+            220,
+            temperature=0.2,
         )
     except Exception:
-        # اگر موتور متن در دسترس نبود، تولید تصویر با همان توضیح اصلی ادامه پیدا می‌کند.
         return prompt
 
 
@@ -1289,14 +1093,10 @@ def _openai_size(w, h):
 
 
 async def gen_image(prompt, w=1024, h=1024, seed=None, model=None):
-    global _LAST_CLASSIC_IMAGE_REQUEST
     hclient = _http()
-    w, h = max(512, min(int(w), 1536)), max(512, min(int(h), 1536))
-    seed = seed if seed is not None else random.randint(1, 999999)
-
     if IMAGE_PROVIDER == "openai" and AI_API_KEY:
         size = _openai_size(w, h)
-        payload = {"model": OPENAI_IMAGE_MODEL, "prompt": prompt[:3500], "size": size, "n": 1}
+        payload = {"model": OPENAI_IMAGE_MODEL, "prompt": prompt[:4000], "size": size, "n": 1}
         if OPENAI_IMAGE_MODEL.startswith("dall-e"):
             payload["response_format"] = "b64_json"
         async with SEM:
@@ -1304,61 +1104,25 @@ async def gen_image(prompt, w=1024, h=1024, seed=None, model=None):
                 AI_BASE_URL + "/images/generations",
                 headers={"Authorization": "Bearer " + AI_API_KEY},
                 json=payload,
-                timeout=150,
+                timeout=180,
             )
         r.raise_for_status()
         it = r.json()["data"][0]
-        if it.get("b64_json"):
-            data = base64.b64decode(it["b64_json"])
-        elif it.get("url"):
-            img_r = await hclient.get(it["url"], timeout=90, follow_redirects=True)
-            img_r.raise_for_status()
-            data = img_r.content
-        else:
-            raise RuntimeError("پاسخ سرویس تصویر فاقد فایل است")
+        data = base64.b64decode(it["b64_json"]) if it.get("b64_json") else (await hclient.get(it["url"])).content
         db.bump("img_calls")
         return data
 
-    params = {
-        "width": w,
-        "height": h,
-        "seed": seed,
-        "nologo": "true",
-        "model": model or IMAGE_MODEL,
-        "enhance": "true",
-    }
-    if POLLINATIONS_API_KEY:
-        # API جدید Pollinations؛ کلید فقط از Environment خوانده می‌شود.
-        url = "https://gen.pollinations.ai/image/" + up.quote(prompt[:1200], safe="")
-        async with SEM:
-            r = await hclient.get(
-                url,
-                params=params,
-                headers={"Authorization": "Bearer " + POLLINATIONS_API_KEY},
-                timeout=150,
-                follow_redirects=True,
-            )
-    else:
-        # API کلاسیک بدون کلید: طبق مستندات فعلی حداکثر یک تصویر در هر ۴۵ ثانیه/IP.
-        # صف را سری می‌کنیم تا درخواست‌های هم‌زمان به 429 و فشار حافظه منجر نشوند.
-        scale = min(1.0, 768 / max(w, h))
-        params["width"] = max(256, int(round(w * scale)))
-        params["height"] = max(256, int(round(h * scale)))
-        params["model"] = "sana"
-        url = POLL_IMAGE + up.quote(prompt[:900], safe="")
-        async with _IMAGE_HTTP_LOCK:
-            delay = POLL_IMAGE_INTERVAL - (time.monotonic() - _LAST_CLASSIC_IMAGE_REQUEST)
-            if delay > 0:
-                await asyncio.sleep(delay)
-            async with SEM:
-                r = await hclient.get(url, params=params, timeout=150, follow_redirects=True)
-            _LAST_CLASSIC_IMAGE_REQUEST = time.monotonic()
-
+    seed = seed if seed is not None else random.randint(1, 999999)
+    url = (
+        POLL_IMAGE
+        + up.quote(prompt[:900], safe="")
+        + f"?width={w}&height={h}&seed={seed}&nologo=true&model={model or IMAGE_MODEL}&enhance=true"
+    )
+    async with SEM:
+        r = await hclient.get(url, timeout=180, follow_redirects=True)
     r.raise_for_status()
-    if not r.content or len(r.content) < 1000:
-        raise RuntimeError("تصویر معتبر از سرویس دریافت نشد")
-    if len(r.content) > 16 * 1024 * 1024:
-        raise RuntimeError("حجم تصویر خروجی بیش از حد مجاز است")
+    if len(r.content) < 1000:
+        raise RuntimeError("تصویر خالی برگشت")
     db.bump("img_calls")
     return r.content
 
@@ -1366,12 +1130,11 @@ async def gen_image(prompt, w=1024, h=1024, seed=None, model=None):
 def media_params(uid):
     beast = int(db.pref(uid, "beast", 0))
     return {
-        # وضوح در مسیر رایگان کلاسیک Pollinations به 768 محدود می‌شود.
         "img": 1280 if beast else 1024,
-        "gif": 448 if beast else 384,
-        "frames": 6 if beast else 5,
-        "gframes": 10 if beast else 8,
-        "speed": max(70, min(250, int(db.pref(uid, "gspeed", 120)))),
+        "gif": 640 if beast else 512,
+        "frames": 8 if beast else 5,
+        "gframes": 14 if beast else 10,
+        "speed": int(db.pref(uid, "gspeed", 120)),
         "effect": db.pref(uid, "geffect", "zoom"),
     }
 
@@ -1443,27 +1206,6 @@ def effect_gif(img_bytes, frames=10, speed=100, effect="zoom", size=512):
     return buf.getvalue()
 
 
-def make_quad_variants(img_bytes, size=640):
-    """چهار نسخه‌ی سبک از یک تصویر با تنظیمات بصری متفاوت؛ فقط یک بار Image API فراخوانی می‌شود."""
-    if not HAS_PIL:
-        return [img_bytes, img_bytes, img_bytes, img_bytes]
-    with Image.open(io.BytesIO(img_bytes)) as raw:
-        base = raw.convert("RGB")
-        base.thumbnail((size, size), Image.LANCZOS)
-        variants = [
-            base.copy(),
-            ImageEnhance.Color(base).enhance(1.25),
-            ImageEnhance.Contrast(base).enhance(1.18),
-            ImageEnhance.Sharpness(ImageEnhance.Brightness(base).enhance(1.06)).enhance(1.35),
-        ]
-        out = []
-        for im in variants:
-            buf = io.BytesIO()
-            im.save(buf, format="JPEG", quality=84, optimize=True)
-            out.append(buf.getvalue())
-        return out
-
-
 def webp_sticker(img_bytes):
     if not HAS_PIL:
         raise RuntimeError("Pillow نصب نیست")
@@ -1509,9 +1251,8 @@ async def webm_sticker(gif_bytes):
 # ---------------- MEDIA FLOWS ----------------
 
 async def send_image_result(message, context, data, prompt):
-    context.user_data["uid"] = getattr(getattr(message, "from_user", None), "id", context.user_data.get("uid", "u"))
-    cache_media(context, "last_img", data, "jpg")
-    context.user_data["last_prompt"] = normalize_fa(prompt)[:1200]
+    context.user_data["last_img"] = data
+    context.user_data["last_prompt"] = prompt
     await message.reply_photo(
         photo=data,
         caption=f"🎨 {prompt[:700]}",
@@ -1524,8 +1265,7 @@ async def send_image_result(message, context, data, prompt):
 
 
 async def send_gif_result(message, context, data, caption):
-    context.user_data["uid"] = getattr(getattr(message, "from_user", None), "id", context.user_data.get("uid", "u"))
-    cache_media(context, "last_gif", data, "gif")
+    context.user_data["last_gif"] = data
     await message.reply_animation(
         animation=InputFile(data, filename="mafa.gif"),
         caption=caption[:900],
@@ -1538,97 +1278,74 @@ async def send_gif_result(message, context, data, caption):
 
 
 async def image_flow(update, context, prompt, style=None):
-    context.user_data["uid"] = update.effective_user.id
     uid = update.effective_user.id
-    if not await begin_media_job(update.effective_message):
-        return
-    w = None
+    mp = media_params(uid)
+    w = await update.effective_message.reply_text("🎨 دارم می‌سازم... (تا ۲ دقیقه)")
     try:
-        w = await update.effective_message.reply_text("🎨 دارم تصویر را با تنظیمات بهینه می‌سازم...")
-        mp = media_params(uid)
         p = await en_prompt(prompt)
         if style and style in IMG_STYLES:
             p = f"{p}, {IMG_STYLES[style][1]}"
         data = await gen_image(p, mp["img"], mp["img"])
-        data = await asyncio.to_thread(optimize_image_bytes, data, 1536, 86)
         await safe_delete(w)
         await send_image_result(update.effective_message, context, data, prompt)
         await award(context, uid, xp=3)
     except Exception as e:
         db.log(uid, "error", f"image: {e}")
-        if w:
-            await safe_delete(w)
-        await update.effective_message.reply_text("⚠️ ساخت تصویر انجام نشد. کمی بعد دوباره امتحان کن؛ جزئیات خطا ثبت شد.", reply_markup=back_kb())
-    finally:
-        end_media_job()
+        await safe_delete(w)
+        await escalate_to_support(update, context, "ساخت عکس")
 
 
 async def gif_text_flow(update, context, prompt):
-    context.user_data["uid"] = update.effective_user.id
     uid = update.effective_user.id
-    if not await begin_media_job(update.effective_message):
-        return
     mp = media_params(uid)
-    w = None
+    n = mp["frames"]
+    w = await update.effective_message.reply_text(f"🎞 ساخت GIF واقعی... (۰/{n})")
     try:
-        w = await update.effective_message.reply_text("🎞 در حال ساخت GIF بهینه...")
         if db.pref(uid, "gif_engine", "frames") == "replicate" and REPLICATE_API_TOKEN and REPLICATE_VIDEO_VERSION and ffmpeg_ok():
-            # مسیر ویدیویی خارجی حفظ شده؛ فقط هنگام فعال‌بودن کلیدهای خودش استفاده می‌شود.
             data = await replicate_gif(prompt)
         else:
-            # یک تصویر پایه + افکت محلی؛ از چند درخواست تصویر پرحجم و rate-limit جلوگیری می‌کند.
             p = await en_prompt(prompt)
-            base = await gen_image(p, mp["img"], mp["img"])
-            await w.edit_text("🎞 در حال متحرک‌سازی تصویر...")
-            data = await asyncio.to_thread(effect_gif, base, mp["gframes"], mp["speed"], mp["effect"], mp["gif"])
-            del base
+            seed = random.randint(1, 999999)
+            frames = []
+            for i in range(n):
+                await w.edit_text(f"🎞 فریم {i+1}/{n} ...")
+                fp = f"{p}, animation frame {i+1} of {n}, subtle motion progression, same scene, same characters, cinematic consistency"
+                frames.append(await gen_image(fp, 768, 768, seed=seed))
+            await w.edit_text("🎞 چسباندن فریم‌ها...")
+            data = await asyncio.to_thread(make_gif_from_frames, frames, mp["speed"], mp["gif"], True)
         await safe_delete(w)
         await send_gif_result(update.effective_message, context, data, f"🎞 {prompt[:600]}")
         db.bump("gif_calls")
         await award(context, uid, xp=6)
     except Exception as e:
         db.log(uid, "error", f"gif: {e}")
-        if w:
-            await safe_delete(w)
-        await update.effective_message.reply_text("⚠️ ساخت GIF انجام نشد. کمی بعد دوباره امتحان کن.", reply_markup=back_kb())
-    finally:
-        end_media_job()
+        await safe_delete(w)
+        await escalate_to_support(update, context, "ساخت GIF")
 
 
 async def gif_photo_flow(update, context, img_bytes):
-    context.user_data["uid"] = update.effective_user.id
     uid = update.effective_user.id
-    if not await begin_media_job(update.effective_message):
-        return
     mp = media_params(uid)
-    w = None
+    w = await update.effective_message.reply_text("🎞 متحرک‌سازی...")
     try:
-        w = await update.effective_message.reply_text("🎞 در حال متحرک‌سازی عکس...")
         data = await asyncio.to_thread(effect_gif, img_bytes, mp["gframes"], mp["speed"], mp["effect"], mp["gif"])
         await safe_delete(w)
-        await send_gif_result(update.effective_message, context, data, "🎞 GIF متحرک از عکس تو")
+        await send_gif_result(update.effective_message, context, data, "🎞 GIF متحرک واقعی از عکس تو")
         db.bump("gif_calls")
         await award(context, uid, xp=4)
     except Exception as e:
         db.log(uid, "error", f"gifphoto: {e}")
-        if w:
-            await safe_delete(w)
-        await update.effective_message.reply_text("⚠️ متحرک‌سازی انجام نشد؛ فرمت یا حجم تصویر را بررسی کن.", reply_markup=back_kb())
-    finally:
-        end_media_job()
+        await safe_delete(w)
+        await escalate_to_support(update, context, "GIF از عکس")
 
 
 async def sticker_flow(update, context, prompt=None, img_bytes=None):
-    context.user_data["uid"] = update.effective_user.id
     uid = update.effective_user.id
-    if not await begin_media_job(update.effective_message):
-        return
-    w = None
+    w = await update.effective_message.reply_text("🎭 ساخت استیکر...")
     try:
-        w = await update.effective_message.reply_text("🎭 در حال ساخت استیکر...")
         if img_bytes is None:
             p = await en_prompt(prompt or "a cute mascot character, sticker style, white background")
-            img_bytes = await gen_image(p + ", sticker design, die-cut, clean outline, white background", 768, 768)
+            img_bytes = await gen_image(p + ", sticker design, die-cut, white background", 768, 768)
         webp = await asyncio.to_thread(webp_sticker, img_bytes)
         await safe_delete(w)
         await update.effective_message.reply_sticker(InputFile(webp, filename="mafa.webp"))
@@ -1636,36 +1353,27 @@ async def sticker_flow(update, context, prompt=None, img_bytes=None):
         await award(context, uid, xp=3)
     except Exception as e:
         db.log(uid, "error", f"sticker: {e}")
-        if w:
-            await safe_delete(w)
-        await update.effective_message.reply_text("⚠️ ساخت استیکر انجام نشد. دوباره امتحان کن.", reply_markup=back_kb())
-    finally:
-        end_media_job()
+        await safe_delete(w)
+        await escalate_to_support(update, context, "استیکر")
 
 
 async def quad_flow(update, context, prompt):
-    context.user_data["uid"] = update.effective_user.id
     uid = update.effective_user.id
-    if not await begin_media_job(update.effective_message):
-        return
-    w = None
+    w = await update.effective_message.reply_text("🧩 ساخت ۴ نسخه...")
     try:
-        w = await update.effective_message.reply_text("🧩 در حال ساخت چهار نسخه...")
         p = await en_prompt(prompt)
-        base = await gen_image(p, 768, 768)
-        variants = await asyncio.to_thread(make_quad_variants, base, 640)
+        seed = random.randint(1, 999999)
+        media = []
+        for i in range(4):
+            b = await gen_image(p, 768, 768, seed=seed + i * 77)
+            media.append(InputMediaPhoto(media=b))
         await safe_delete(w)
-        media = [InputMediaPhoto(media=b) for b in variants]
         await update.effective_message.reply_media_group(media)
-        del base, variants, media
         await award(context, uid, xp=5)
     except Exception as e:
         db.log(uid, "error", f"quad: {e}")
-        if w:
-            await safe_delete(w)
-        await update.effective_message.reply_text("⚠️ ساخت نسخه‌ها انجام نشد. کمی بعد دوباره امتحان کن.", reply_markup=back_kb())
-    finally:
-        end_media_job()
+        await safe_delete(w)
+        await escalate_to_support(update, context, "۴ نسخه")
 
 
 async def replicate_gif(prompt):
@@ -1702,21 +1410,21 @@ async def replicate_gif(prompt):
 
 async def cb_gif_dl(update, context):
     q = update.callback_query
-    data = load_cached_media(context, "last_gif")
+    data = context.user_data.get("last_gif")
     if not data:
-        await safe_callback_answer(q,"اول یک GIF بساز", show_alert=True)
+        await q.answer("اول یک GIF بساز", show_alert=True)
         return
-    await safe_callback_answer(q,)
+    await q.answer()
     await q.message.reply_document(InputFile(data, filename="mafa.gif"), caption="📥 فایل GIF خام")
 
 
 async def cb_gif_webp(update, context):
     q = update.callback_query
-    data = load_cached_media(context, "last_gif")
+    data = context.user_data.get("last_gif")
     if not data:
-        await safe_callback_answer(q,"اول یک GIF بساز", show_alert=True)
+        await q.answer("اول یک GIF بساز", show_alert=True)
         return
-    await safe_callback_answer(q,"🎭 ساخت استیکر ثابت...")
+    await q.answer("🎭 ساخت استیکر ثابت...")
     try:
         png = gif_first_frame(data)
         webp = await asyncio.to_thread(webp_sticker, png)
@@ -1728,14 +1436,14 @@ async def cb_gif_webp(update, context):
 
 async def cb_gif_webm(update, context):
     q = update.callback_query
-    data = load_cached_media(context, "last_gif")
+    data = context.user_data.get("last_gif")
     if not data:
-        await safe_callback_answer(q,"اول یک GIF بساز", show_alert=True)
+        await q.answer("اول یک GIF بساز", show_alert=True)
         return
     if not ffmpeg_ok():
-        await safe_callback_answer(q,"استیکر متحرک نیاز به ffmpeg دارد؛ نسخه ثابت را بزن.", show_alert=True)
+        await q.answer("استیکر متحرک نیاز به ffmpeg دارد؛ نسخه ثابت را بزن.", show_alert=True)
         return
-    await safe_callback_answer(q,"🎭 ساخت استیکر متحرک...")
+    await q.answer("🎭 ساخت استیکر متحرک...")
     try:
         webm = await webm_sticker(data)
         await q.message.reply_sticker(InputFile(webm, filename="mafa.webm"))
@@ -1746,7 +1454,7 @@ async def cb_gif_webm(update, context):
 
 async def cb_img_again(update, context):
     q = update.callback_query
-    await safe_callback_answer(q,)
+    await q.answer()
     prompt = context.user_data.get("last_prompt")
     if not prompt:
         await q.message.reply_text("🎨 توضیح تصویر را بفرست:")
@@ -1757,8 +1465,8 @@ async def cb_img_again(update, context):
 
 async def cb_img_gif(update, context):
     q = update.callback_query
-    await safe_callback_answer(q,)
-    data = load_cached_media(context, "last_img")
+    await q.answer()
+    data = context.user_data.get("last_img")
     if not data:
         await q.message.reply_text("🎞 اول یک عکس بساز یا بفرست.")
         return
@@ -1767,8 +1475,8 @@ async def cb_img_gif(update, context):
 
 async def cb_img_st(update, context):
     q = update.callback_query
-    await safe_callback_answer(q,)
-    data = load_cached_media(context, "last_img")
+    await q.answer()
+    data = context.user_data.get("last_img")
     if not data:
         await q.message.reply_text("🎭 اول یک عکس بساز یا بفرست.")
         return
@@ -1777,7 +1485,7 @@ async def cb_img_st(update, context):
 
 async def cb_img_quad(update, context):
     q = update.callback_query
-    await safe_callback_answer(q,)
+    await q.answer()
     prompt = context.user_data.get("last_prompt")
     if not prompt:
         await q.message.reply_text("🧩 توضیح را بفرست:")
@@ -3959,4 +3667,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-==========
