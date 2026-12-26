@@ -5082,6 +5082,562 @@ async def cb_group_rules(update, context, gid):
 #   grules:<gid> → cb_group_rules | gfd:<id> → cb_group_filter_del
 # در on_my_member (قسمت ۵): اگر chat.type != private → on_my_member_group(update, context)
 # allowed_updates باید شامل CHAT_MEMBER و CHANNEL_POST هم باشد.# ============================================================
+# PART 4.5 — MAFA BRAIN v7  (مغز متفکر: فهم → فکر → پاسخ → بازبینی)
+# جای این بلوک: دقیقاً بین قسمت ۴ و قسمت ۵
+# ============================================================
+import json as _bjson
+
+BRAIN_VER = "BRAIN-7"
+BRAIN_CFG = {
+    "plan_tokens": 650,
+    "answer_tokens": 2400,
+    "repair_tokens": 2000,
+    "hist": 10,
+    "deadline": 165,      # بودجهٔ کل زمان یک پاسخ (ثانیه)
+}
+COOLDOWN_SECONDS = 0.3    # کاهش مکث آزاردهندهٔ روتر
+
+# ---------------- ۱) فهم ورودی ----------------
+_PINGLISH = {
+    "salam": "سلام", "slm": "سلام", "hi": "سلام", "hello": "سلام",
+    "chetori": "چطوری", "chetor": "چطور", "khoobi": "خوبی", "khubi": "خوبی",
+    "merci": "ممنون", "mamnoon": "ممنون", "mamnun": "ممنون", "thanks": "ممنون",
+    "bye": "خداحافظ", "khodafez": "خداحافظ", "esmet": "اسمت",
+    "komak": "کمک", "help": "راهنما", "lotfan": "لطفا", "are": "آره", "na": "نه",
+    "ok": "باشه", "chi": "چی", "chie": "چیه", "chikar": "چه کار",
+}
+_TYPO = {
+    "صلام": "سلام", "سلم": "سلام", "سلاام": "سلام",
+    "خدافظ": "خداحافظ", "خدافط": "خداحافظ",
+    "ممنوم": "ممنون", "ممنونم": "ممنون", "مرصی": "مرسی",
+    "چطوری؟": "چطوری", "خوبی؟": "خوبی",
+    "نیخوام": "نمی‌خوام", "میخام": "می‌خوام", "نمیدونم": "نمی‌دونم",
+    "علکی": "الکی", "سحبت": "صحبت", "کلمل": "کامل",
+}
+_STOP = {"این", "اون", "است", "هست", "که", "چی", "چیه", "چطور", "چگونه", "برای",
+         "از", "به", "با", "را", "من", "تو", "ما", "شما", "یک", "یه", "در", "و",
+         "هم", "تا", "اگر", "آیا", "لطفا", "لطفاً", "بگو", "بده", "کن", "می"}
+
+def _brain_unstretch(t):
+    def rep(m):
+        c = m.group(1)
+        return c * 2 if c.isalpha() else m.group(0)
+    return re.sub(r"(.)\1{2,}", rep, t or "")
+
+def brain_norm(t):
+    """نرمال‌سازی برای فهم ماشین (متن اصلی کاربر دست‌نخورده به مدل می‌رود)."""
+    s = norm(t or "")
+    s = _brain_unstretch(s)
+    s = s.replace("\u200c", " ")
+    s = re.sub(r"[!！?؟.,،:;~\-_]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    low = s.lower()
+    if re.fullmatch(r"[a-z\s]{2,40}", low):
+        ws = [_PINGLISH.get(w, w) for w in low.split()]
+        if any(w in _PINGLISH.values() for w in ws):
+            s = " ".join(ws)
+    for a, b in _TYPO.items():
+        s = s.replace(a, b)
+    return s.strip()
+
+_QUESTIONY = re.compile(r"(چطور|چگونه|چرا|چیست|چیه|آیا|کدام|کدوم|چه فرقی|توضیح|آموزش|راهنمایی کن|یعنی)")
+
+def _brain_action(s):
+    """اکشن واقعی (نه سؤال دربارهٔ آن اکشن)."""
+    if not s or len(s) > 70 or _QUESTIONY.search(s):
+        return None
+    if re.search(r"(عکس|تصویر|پوستر|والپیپر|لوگو)", s) and re.search(r"(بساز|بکش|طراحی|درست کن|میخوام|می خوام)", s):
+        return "image"
+    if re.fullmatch(r"(عکس|تصویر|عکس بساز|تصویر بساز)", s):
+        return "image"
+    if re.search(r"(گیف|gif|متحرک|انیمیشن)", s) and re.search(r"(بساز|درست کن|میخوام)", s):
+        return "gif"
+    if re.fullmatch(r"(گیف|گیف بساز|gif)", s):
+        return "gif"
+    if re.fullmatch(r"(منو|منوی اصلی|menu|برگرد|برگشت|شروع)", s):
+        return "menu"
+    if re.fullmatch(r"(راهنما|کمک|help)", s):
+        return "help"
+    if re.fullmatch(r"(پشتیبانی|support|اپراتور|ادمین)", s):
+        return "support"
+    if re.fullmatch(r"(بازی|بازی ها|بازیها|games|گیم)", s):
+        return "games"
+    if re.fullmatch(r"(ابزار|ابزارها|tools)", s):
+        return "tools"
+    if re.fullmatch(r"(حافظه پاک|پاک کن|فراموش کن|clear)", s):
+        return "clear"
+    return None
+
+_TALK = {
+    "greet": ["سلام", "درود", "سلام علیکم", "های", "هلو", "hi", "hello", "صبح بخیر", "شب بخیر"],
+    "howru": ["چطوری", "خوبی", "چه خبر", "چطوری تو", "احوالت"],
+    "thanks": ["ممنون", "مرسی", "سپاس", "دمت گرم", "تشکر", "thanks", "دستت درد نکنه"],
+    "bye": ["خداحافظ", "بای", "فعلا", "bye", "یا علی", "میرم"],
+    "who": ["اسمت چیه", "کی هستی", "تو کی ای", "خودتو معرفی کن", "اسمت"],
+    "time": ["ساعت", "ساعت چنده", "الان ساعت چند", "ساعت چند"],
+    "date": ["تاریخ", "امروز چندمه", "تاریخ امروز", "امروز چندم", "چه روزیه"],
+}
+
+def _brain_smalltalk(s):
+    """فقط وقتی پیام واقعاً همان عبارت کوتاه است — نه وقتی سؤال واقعی دارد."""
+    if not s or len(s) > 32 or len(s.split()) > 5:
+        return None
+    for k, arr in _TALK.items():
+        if s in arr:
+            return k
+    m = difflib.get_close_matches(s, [x for a in _TALK.values() for x in a if len(x) >= 3],
+                                  n=1, cutoff=0.86)
+    if m:
+        for k, arr in _TALK.items():
+            if m[0] in arr:
+                return k
+    return None
+
+def detect_intent(t):
+    """جایگزین نسخهٔ قسمت ۱: دیگر سؤال واقعی را با جواب آماده نمی‌بلعد."""
+    s = brain_norm(t)
+    if not s:
+        return None
+    return _brain_action(s) or _brain_smalltalk(s)
+
+def offline_answer(t):
+    """فقط احوال‌پرسی خالص؛ بقیه می‌رود به مغز."""
+    s = brain_norm(t)
+    k = _brain_smalltalk(s)
+    if not k:
+        return None
+    h = datetime.now(TEHRAN).hour
+    if k == "greet":
+        base = "صبح بخیر" if 5 <= h < 12 else "ظهر بخیر" if 12 <= h < 17 else "عصر بخیر" if 17 <= h < 21 else "سلام"
+        return random.choice([f"{base}! 🌹 چه کاری برات انجام بدم؟",
+                              f"{base} 🙂 بگو چه می‌خواهی.",
+                              f"{base}! در خدمتم."])
+    if k == "howru":
+        return random.choice(["خوبم، ممنون 🙂 تو چطوری؟ چه کمکی بکنم؟",
+                              "روبراهم! بگو چه کار داریم.",
+                              "عالی 😄 چه کاری برات انجام بدم؟"])
+    if k == "thanks":
+        return random.choice(["خواهش می‌کنم 🙏", "قربانت 🙂 کاری داشتی بگو.", "خواهش! در خدمتم."])
+    if k == "bye":
+        return random.choice(["👋 به امید دیدار!", "مراقب خودت باش 👋", "فعلاً 🙂 هر وقت خواستی برگرد."])
+    if k == "who":
+        return (f"من {BOT_NAME_FA} ({BOT_NAME}) هستم 🤖\n"
+                "می‌فهمم چه می‌خواهی، روش فکر می‌کنم، بعد جواب کامل می‌دهم.\n"
+                "گفتگو، عکس، گیف، بازی، ابزار و مدیریت گروه.")
+    if k == "time":
+        return "🕐 الان: " + now_fa() + " (به وقت ایران)"
+    if k == "date":
+        n = datetime.now(TEHRAN)
+        wd = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه"][n.weekday()]
+        return f"📅 امروز {wd} — {now_fa()} (به وقت ایران)"
+    return None
+
+# ---------------- ۲) تحلیل معنایی ----------------
+_KIND_RX = [
+    ("code", r"(کد|برنامه|اسکریپت|تابع|کلاس|باگ|ارور|خطا|پایتون|python|javascript|جاوا|sql|html|css|api|سرور|دیتابیس)"),
+    ("emotional", r"(ناراحت|استرس|اضطراب|غمگین|افسرد|تنهام|خسته ام|خسته‌ام|ناامید|حال بد)"),
+    ("health", r"(درد|بیماری|دارو|علائم|درمان|سلامت|پزشک|تب|سردرد)"),
+    ("legal", r"(قرارداد|قانون|حقوقی|شکایت|دادگاه|وکیل|ارث)"),
+    ("finance", r"(سرمایه|وام|بورس|ارز دیجیتال|سود|مالیات|قسط|تورم)"),
+    ("creative", r"(داستان|شعر|کپشن|سناریو|ایده|نام برند|متن تبلیغ)"),
+    ("opinion", r"(نظرت|فکر می کنی|فکر میکنی|کدوم بهتر|کدام بهتر|بهتره)"),
+    ("task", r"(بنویس|بساز|طراحی کن|خلاصه کن|ترجمه کن|مرتب کن|بازنویسی|لیست کن|برنامه ریزی)"),
+]
+
+def brain_analyze(t, uid=0):
+    s = brain_norm(t)
+    words = s.split()
+    fa = is_fa(t)
+    kind = "question"
+    for k, rx in _KIND_RX:
+        if re.search(rx, s):
+            kind = k
+            break
+    else:
+        if len(words) <= 3 and "؟" not in t and "?" not in t:
+            kind = "smalltalk"
+
+    asks = []
+    for part in re.split(r"[؟?\n]+| همچنین | و اینکه ", t):
+        p = (part or "").strip(" .،,؛;:-")
+        if len(p) >= 6:
+            asks.append(p)
+    nums = re.findall(r"(?:^|\n)\s*[0-9۰-۹]+[\).\-]\s*(.+)", t)
+    if len(nums) > 1:
+        asks = [x.strip() for x in nums]
+    if not asks:
+        asks = [t.strip()]
+    asks = asks[:6]
+
+    cx = 0
+    if len(t) > 220: cx += 1
+    if len(asks) > 1: cx += 1
+    if kind in ("code", "health", "legal", "finance"): cx += 1
+    if re.search(r"(چرا|تحلیل|مقایسه|اثبات|بهینه|معماری|استدلال|قدم به قدم)", s): cx += 1
+    cx = min(3, cx)
+
+    needs = []
+    for rx, tag in [(r"(کوتاه|خلاصه|مختصر)", "کوتاه"), (r"(کامل|جامع|با جزئیات|دقیق)", "کامل"),
+                    (r"(قدم به قدم|مرحله به مرحله|گام به گام)", "قدم‌به‌قدم"),
+                    (r"(مثال|نمونه)", "با مثال"), (r"(جدول)", "جدول"),
+                    (r"(فقط کد|بدون توضیح)", "فقط کد"), (r"(لیست|فهرست)", "لیست"),
+                    (r"(به انگلیسی|english)", "خروجی انگلیسی"), (r"(ساده|مثل بچه)", "خیلی ساده")]:
+        if re.search(rx, s):
+            needs.append(tag)
+
+    hist = db.history(uid, 2) if uid else []
+    follow = bool(hist) and (len(words) <= 6 or bool(re.search(r"^(اون|همون|این|بیشتر|چرا|مثال|خب|پس|ادامه)", s)))
+
+    return {"s": s, "fa": fa, "kind": kind, "asks": asks, "complexity": cx,
+            "needs": needs, "follow": follow, "words": len(words)}
+
+# ---------------- ۳) داده‌های قطعی (ضد توهم) ----------------
+def brain_facts(t):
+    s = brain_norm(t)
+    facts = []
+    if re.search(r"(ساعت|الان چند|time)", s):
+        facts.append("زمان دقیق الان به وقت ایران: " + now_fa())
+    if re.search(r"(تاریخ|امروز|چندمه|چندم|date)", s):
+        n = datetime.now(TEHRAN)
+        wd = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه"][n.weekday()]
+        facts.append(f"تاریخ امروز ایران: {now_fa()} — روز {wd}")
+    for m in re.findall(r"[0-9۰-۹][0-9۰-۹\.\+\-\*/\^\(\)\s×÷%]{2,40}", t or ""):
+        v = safe_calc(m)
+        if v is not None:
+            facts.append(f"محاسبهٔ دقیق: {m.strip()} = {v}")
+        if len(facts) >= 7:
+            break
+    try:
+        u = conv_unit(s)
+        if u:
+            facts.append("تبدیل واحد دقیق: " + u)
+    except Exception:
+        pass
+    if "نوروز" in s:
+        n = datetime.now(TEHRAN).date()
+        jy, _, _ = to_jalali(n.year, n.month, n.day)
+        ny = date(*j2g(jy + 1, 1, 1))
+        if (ny - n).days <= 0:
+            ny = date(*j2g(jy + 2, 1, 1))
+        facts.append(f"روزهای باقی‌مانده تا نوروز: {(ny - n).days}")
+    return facts[:8]
+
+# ---------------- ۴) موتور مدل (قوی‌تر + ضد چینی) ----------------
+async def ai_raw(msgs, max_tokens=1400, model=None, temperature=0.7, user_fa=None):
+    h = _http()
+    if user_fa is None:
+        u = ""
+        for m in reversed(msgs):
+            if m.get("role") == "user":
+                c = m.get("content")
+                u = c if isinstance(c, str) else " ".join(
+                    p.get("text", "") for p in c if isinstance(p, dict))
+                break
+        user_fa = is_fa(u)
+    msgs = list(msgs)
+    if user_fa:
+        msgs = [{"role": "system", "content": LANG_RULE +
+                 " اگر پاسخ فارسی نیست یا کاراکتر چینی دارد، آن را ننویس؛ فقط فارسی بنویس."}] + msgs
+    last_err = None
+    async with SEM:
+        if AI_API_KEY:
+            for attempt in range(2):
+                try:
+                    payload = {"model": model or AI_MODEL, "messages": msgs,
+                               "max_tokens": max_tokens, "temperature": temperature}
+                    r = await h.post(AI_BASE_URL + "/chat/completions",
+                                     headers={"Authorization": "Bearer " + AI_API_KEY},
+                                     json=payload, timeout=110)
+                    if r.status_code == 400 and "max_tokens" in (r.text or ""):
+                        payload["max_completion_tokens"] = payload.pop("max_tokens")
+                        r = await h.post(AI_BASE_URL + "/chat/completions",
+                                         headers={"Authorization": "Bearer " + AI_API_KEY},
+                                         json=payload, timeout=110)
+                    if r.status_code == 200:
+                        txt = clean_model_output(r.json()["choices"][0]["message"].get("content") or "")
+                        if txt and not needs_retry(txt, user_fa):
+                            db.bump("ai_calls")
+                            return txt
+                        last_err = RuntimeError("خروجی نامعتبر")
+                    else:
+                        last_err = RuntimeError("api " + str(r.status_code))
+                except Exception as e:
+                    last_err = e
+                await asyncio.sleep(0.6)
+        for mdl in ("openai", "openai-fast", "mistral"):
+            try:
+                r = await h.post(POLL_TEXT, json={"messages": msgs, "model": mdl}, timeout=110)
+                if r.status_code == 200:
+                    txt = clean_model_output(_poll_text_extract(r))
+                    if txt and not needs_retry(txt, user_fa):
+                        db.bump("ai_calls")
+                        return txt
+                    last_err = RuntimeError("خروجی نامعتبر")
+                else:
+                    last_err = RuntimeError("text " + str(r.status_code))
+            except Exception as e:
+                last_err = e
+            await asyncio.sleep(0.8)
+        try:
+            s_txt = "\n".join(m["content"] for m in msgs
+                              if m.get("role") == "system" and isinstance(m.get("content"), str))
+            u_txt = "\n".join(m["content"] for m in msgs
+                              if m.get("role") == "user" and isinstance(m.get("content"), str))
+            r = await h.get(POLL_TEXT + up.quote((s_txt + "\n" + u_txt)[:1500], safe=""),
+                            params={"model": "openai"}, timeout=110)
+            if r.status_code == 200:
+                txt = clean_model_output(r.text)
+                if txt:
+                    db.bump("ai_calls")
+                    return txt
+        except Exception as e:
+            last_err = e
+    raise last_err or RuntimeError("موتور هوش پاسخ نداد")
+
+# ---------------- ۵) فکر کردن (نقشهٔ پاسخ) ----------------
+_PLAN_SYS = (
+    "تو موتور تحلیل یک دستیار فارسی هستی. پیام کاربر را دقیق و کامل تحلیل کن. "
+    "فقط یک JSON معتبر برگردان، بدون هیچ متن اضافه و بدون بلوک کد. "
+    "ساختار دقیق:\n"
+    '{"intent":"خلاصهٔ دقیق خواستهٔ کاربر",'
+    '"asks":["هر چیزی که کاربر خواسته، جداگانه"],'
+    '"approach":"بهترین روش پاسخ در ۲ جمله",'
+    '"key_points":["نکته‌های ضروری که باید در پاسخ باشد"],'
+    '"pitfalls":["اشتباه رایج یا جایی که نباید توهم زد"],'
+    '"format":"قالب مناسب پاسخ",'
+    '"need_clarify":false,"clarify":""}\n'
+    "اگر پیام واقعاً مبهم است و بدون توضیح نمی‌شود جواب داد، need_clarify را true کن و در clarify یک سؤال کوتاه بنویس."
+)
+
+def _parse_json(raw):
+    t = (raw or "").strip()
+    t = re.sub(r"^```[a-zA-Z]*\s*", "", t)
+    t = re.sub(r"```$", "", t).strip()
+    i, j = t.find("{"), t.rfind("}")
+    if i < 0 or j <= i:
+        return None
+    try:
+        d = _bjson.loads(t[i:j + 1])
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+async def _brain_plan(text, an, uid):
+    hist = db.history(uid, 4)
+    ctx = "\n".join(("کاربر: " if h["role"] == "user" else "دستیار: ") + h["content"][:220]
+                    for h in hist)
+    hint = (f"تحلیل اولیه: نوع={an['kind']} پیچیدگی={an['complexity']} "
+            f"خواسته‌ها={len(an['asks'])} قالب‌های خواسته‌شده={','.join(an['needs']) or '-'}")
+    body = (("گفتگوی اخیر:\n" + ctx + "\n\n") if ctx else "") + hint + "\n\nپیام کاربر:\n" + text[:2500]
+    try:
+        raw = await ai_raw([{"role": "system", "content": _PLAN_SYS},
+                            {"role": "user", "content": body}],
+                           BRAIN_CFG["plan_tokens"], temperature=0.2, user_fa=False)
+        d = _parse_json(raw)
+        if d:
+            if not isinstance(d.get("asks"), list) or not d["asks"]:
+                d["asks"] = an["asks"]
+            return d
+    except Exception:
+        pass
+    return {"intent": text[:120], "asks": an["asks"], "approach": "",
+            "key_points": [], "pitfalls": [], "format": "", "need_clarify": False, "clarify": ""}
+
+# ---------------- ۶) پاسخ‌سازی ----------------
+def _answer_system(persona, an, plan, facts, depth):
+    p = [f"تو {BOT_NAME_FA} ({BOT_NAME}) هستی؛ دستیار فارسی دقیق و باهوش.",
+         PERSONAS.get(persona, PERSONAS["default"])[1], LANG_RULE]
+    p.append("سبک پاسخ: اول جواب اصلی را مستقیم بده، بعد جزئیات لازم. "
+             "تعارف و مقدمه‌چینی نکن. جملهٔ کلیشه‌ای مثل «به عنوان یک هوش مصنوعی» ننویس. "
+             "سؤال را دوباره تکرار نکن. حرف اضافه و تعریف از خودت نگو.")
+    if an["kind"] == "emotional":
+        p.append("کاربر حال روحی خوبی ندارد: اول همدلی کوتاه و واقعی، بعد یک راهکار عملی کوچک. نصیحت طولانی نکن.")
+    if an["kind"] == "code":
+        p.append("کد کامل و اجراپذیر بده، داخل بلوک ``` با نام زبان. بعدش توضیح کوتاه. اگر فرضی گرفتی بگو.")
+    if an["kind"] in ("health", "legal", "finance"):
+        p.append("اطلاعات عمومی و دقیق بده، ریسک‌ها را بگو، و یک‌بار کوتاه یادآوری کن جایگزین متخصص نیستی.")
+    asks = (plan or {}).get("asks") or an["asks"]
+    if len(asks) > 1:
+        p.append("کاربر چند خواسته دارد؛ به همهٔ این‌ها جداگانه و کامل پاسخ بده:\n- " +
+                 "\n- ".join(str(a)[:200] for a in asks[:6]))
+    if (plan or {}).get("approach"):
+        p.append("روش پیشنهادی پاسخ: " + str(plan["approach"])[:400])
+    kp = (plan or {}).get("key_points") or []
+    if kp:
+        p.append("این نکته‌ها حتماً باید در پاسخ باشند:\n- " + "\n- ".join(str(x)[:180] for x in kp[:8]))
+    pit = (plan or {}).get("pitfalls") or []
+    if pit:
+        p.append("از این اشتباه‌ها پرهیز کن: " + "؛ ".join(str(x)[:120] for x in pit[:5]))
+    if facts:
+        p.append("این داده‌ها همین الان محاسبه/بررسی شده‌اند و قطعی‌اند؛ دقیقاً از همین‌ها استفاده کن:\n- " +
+                 "\n- ".join(facts))
+    if an["needs"]:
+        p.append("قالب‌های خواسته‌شده توسط کاربر را رعایت کن: " + "، ".join(an["needs"]))
+    if an["follow"]:
+        p.append("این پیام ادامهٔ گفتگوی قبلی است؛ از контекст قبلی استفاده کن و از صفر شروع نکن.".replace("контекст", "زمینه"))
+    p.append("ضد توهم: عدد، لینک، منبع، تاریخ یا اسم جعلی نساز. اگر مطمئن نیستی صریح بگو "
+             "«مطمئن نیستم» و بگو چطور می‌شود بررسی کرد. اگر چیزی را نمی‌دانی، صادقانه بگو.")
+    if depth == "deep":
+        p.append("عمیق و کامل جواب بده؛ مرحله‌به‌مرحله فکر کن ولی فقط نتیجهٔ نهایی مرتب را بنویس.")
+    return "\n".join(p)
+
+def _brain_polish(t):
+    t = clean_model_output(t or "")
+    t = re.sub(r"^(به عنوان|به‌عنوان) یک (هوش مصنوعی|مدل زبانی|ربات)[^\n]*\n+", "", t)
+    t = re.sub(r"^\s*(سؤال شما|در پاسخ به سؤال شما)[^\n]*\n+", "", t)
+    if t.count("```") % 2 == 1:
+        t += "\n```"
+    return re.sub(r"\n{3,}", "\n\n", t).strip()
+
+def _covered(ask, ans):
+    a = brain_norm(ans).lower()
+    ws = [w for w in brain_norm(ask).lower().split() if len(w) >= 3 and w not in _STOP]
+    if not ws:
+        return True
+    hit = sum(1 for w in ws[:8] if w in a)
+    return hit >= max(1, min(3, len(ws[:8]) // 3))
+
+def _needs_fix(ans, asks, user_fa):
+    if not ans or len(ans.strip()) < 25:
+        return "پاسخ خیلی کوتاه یا خالی است"
+    if needs_retry(ans, user_fa):
+        return "زبان پاسخ اشتباه است؛ باید فارسی روان باشد"
+    if ans.count("```") % 2 == 1:
+        return "بلوک کد ناقص است"
+    miss = [a for a in asks[:6] if not _covered(a, ans)]
+    if miss and len(asks) > 1:
+        return "این بخش‌های سؤال بی‌جواب مانده: " + " | ".join(m[:90] for m in miss[:3])
+    return None
+
+async def _brain_repair(text, ans, problem, sys_p, an):
+    try:
+        out = await ai_raw([
+            {"role": "system", "content": sys_p +
+             "\n\nبازبینی: پاسخ قبلی این ایراد را دارد: " + problem +
+             "\nپاسخ نهایی اصلاح‌شده و کامل را بنویس. فقط خودِ پاسخ، بدون توضیح دربارهٔ اصلاح."},
+            {"role": "user", "content": "سؤال کاربر:\n" + text[:2000] +
+             "\n\nپاسخ قبلی (ناقص):\n" + (ans or "")[:2500]},
+        ], BRAIN_CFG["repair_tokens"], temperature=0.35, user_fa=an["fa"])
+        return out or ans
+    except Exception:
+        return ans
+
+def _brain_depth(uid, text, an):
+    pref = db.pref(uid, "brain", "auto")
+    if pref in ("fast", "normal", "deep"):
+        return pref
+    s = brain_norm(text)
+    if s.startswith("عمیق") or "دقیق و کامل" in s:
+        return "deep"
+    if s.startswith("سریع") or "کوتاه جواب بده" in s:
+        return "fast"
+    if an["complexity"] >= 2 or len(an["asks"]) > 1 or an["kind"] in ("code", "health", "legal", "finance"):
+        return "deep"
+    if an["kind"] in ("question", "task", "opinion", "emotional", "creative"):
+        return "normal"
+    return "fast"
+
+# ---------------- ۷) خط لولهٔ اصلی ----------------
+async def ai_chat(uid, text, persona=None):
+    t0 = time.time()
+    text = (text or "").strip()
+    if not text:
+        return "پیامت خالی بود 🙂 بگو چه کاری برات انجام بدم."
+    persona = persona or db.pref(uid, "persona", "default")
+    an = brain_analyze(text, uid)
+    facts = brain_facts(text)
+    depth = _brain_depth(uid, text, an)
+
+    plan = None
+    if depth in ("normal", "deep"):
+        plan = await _brain_plan(text, an, uid)
+        if (plan or {}).get("need_clarify") and len(text) < 28 and not an["follow"]:
+            q = str(plan.get("clarify") or "").strip()
+            if q:
+                db.add_msg(uid, "user", text)
+                db.add_msg(uid, "assistant", q)
+                return q
+
+    sys_p = _answer_system(persona, an, plan, facts, depth)
+    hist = db.history(uid, BRAIN_CFG["hist"])
+    msgs = [{"role": "system", "content": sys_p}] + hist + [{"role": "user", "content": text}]
+    temp = 0.8 if an["kind"] == "creative" else 0.35
+    ans = await ai_raw(msgs, BRAIN_CFG["answer_tokens"], temperature=temp, user_fa=an["fa"])
+    ans = _brain_polish(ans)
+
+    problem = _needs_fix(ans, an["asks"], an["fa"])
+    if depth == "deep" and not problem and len(ans) < 180 and an["complexity"] >= 2:
+        problem = "پاسخ برای این سؤال پیچیده خیلی سطحی است؛ کامل‌تر و دقیق‌تر بنویس"
+    if problem and time.time() - t0 < BRAIN_CFG["deadline"]:
+        ans = _brain_polish(await _brain_repair(text, ans, problem, sys_p, an))
+
+    if not ans:
+        ans = ("متأسفانه الان جواب مطمئنی نتونستم بسازم. "
+               "سؤالت رو کمی دقیق‌تر یا کوتاه‌تر بپرس تا درست جواب بدم.")
+    db.add_msg(uid, "user", text)
+    db.add_msg(uid, "assistant", ans)
+    db.bump("brain_calls")
+    db.log(uid, "brain", f"{depth}/{an['kind']}/{int(time.time()-t0)}s")
+    return ans
+
+# ---------------- ۸) تحلیل تصویر هم دقیق‌تر ----------------
+async def ai_vision(uid, data, caption=""):
+    if len(data) > MAX_FILE_MB * 1024 * 1024:
+        raise RuntimeError(f"عکس بزرگ‌تر از {MAX_FILE_MB}MB است")
+    b64 = base64.b64encode(data).decode()
+    q = (caption or "").strip() or "این تصویر را دقیق و کامل به فارسی تحلیل کن: چه می‌بینی، جزئیات مهم، و اگر متنی هست آن را بخوان."
+    msgs = [
+        {"role": "system", "content": LANG_RULE +
+         " دقیق نگاه کن. چیزی که در تصویر نیست را حدس نزن. اگر مطمئن نیستی بگو."},
+        {"role": "user", "content": [
+            {"type": "text", "text": q},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        ]},
+    ]
+    h = _http()
+    async with SEM:
+        if AI_API_KEY:
+            try:
+                r = await h.post(AI_BASE_URL + "/chat/completions",
+                                 headers={"Authorization": "Bearer " + AI_API_KEY},
+                                 json={"model": VISION_MODEL, "messages": msgs, "max_tokens": 1300},
+                                 timeout=120)
+                if r.status_code == 200:
+                    txt = clean_model_output(r.json()["choices"][0]["message"].get("content") or "")
+                    if txt:
+                        db.bump("vision_calls")
+                        return txt
+            except Exception:
+                pass
+        r = await h.post(POLL_TEXT, json={"messages": msgs, "model": "openai"}, timeout=150)
+        r.raise_for_status()
+        txt = clean_model_output(_poll_text_extract(r))
+        if not txt:
+            raise RuntimeError("تحلیل تصویر ناموفق")
+        db.bump("vision_calls")
+        return txt
+
+# ---------------- ۹) دستورهای اختیاری مغز ----------------
+async def cmd_think(update, context):
+    uid = update.effective_user.id
+    order = ["auto", "fast", "normal", "deep"]
+    cur = db.pref(uid, "brain", "auto")
+    nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "auto"
+    db.setpref(uid, "brain", nxt)
+    fa = {"auto": "خودکار", "fast": "سریع (۱ مرحله)", "normal": "معمولی (فهم+فکر+جواب)",
+          "deep": "عمیق (فهم+فکر+جواب+بازبینی)"}
+    await update.effective_message.reply_text("🧠 حالت فکر: " + fa[nxt], reply_markup=back_kb())
+
+async def cmd_brain(update, context):
+    uid = update.effective_user.id
+    await update.effective_message.reply_text(
+        f"🧠 {BRAIN_VER}\n"
+        f"حالت: {db.pref(uid, 'brain', 'auto')}\n"
+        f"موتور: {'کلید اختصاصی ✅' if AI_API_KEY else 'رایگان 🆓 (کیفیت پایین‌تر)'}\n"
+        f"مدل: {AI_MODEL if AI_API_KEY else 'pollinations'}\n"
+        f"پاسخ‌های ساخته‌شده: {db.kv('brain_calls', '0')}\n"
+        f"خط لوله: فهم → داده‌های قطعی → نقشهٔ فکر → پاسخ → بازبینی",
+        reply_markup=back_kb())# ============================================================
 # PART 5 — MENUS / ROUTER / ADMIN / COMMANDS / MAIN  (قسمت ۵/۵)
 # ============================================================
 from telegram import (
