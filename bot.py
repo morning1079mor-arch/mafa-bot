@@ -97,11 +97,11 @@ BOT_VERSION = "ULTRA-5.0"
 BOT_USERNAME_CACHE = ""
 
 # هیچ توکن واقعی داخل کد قرار نمی‌گیرد.
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9148164338:AAEBZS7ysGiMnl5v6LtXgeeU5TnQ4Nf7SDs").strip()
 
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 
-ADMIN_PUBLIC = ""
+ADMIN_PUBLIC = "8356098018"
 
 BASE_DIR = Path(
     os.getenv("BOT_DATA_DIR", ".")
