@@ -3984,6 +3984,588 @@ def main():
     app.run_polling(
         allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY, Update.MY_CHAT_MEMBER],
         drop_pending_updates=True,
+    )# ============================================================
+# 🚑 EMERGENCY RAM PATCH — قبل از دو خط آخر فایل پیست شود
+# رسانه از RAM به دیسک می‌رود + همزمانی کم + پاکسازی خودکار
+# ============================================================
+import gc as _gc
+
+MAX_CONCURRENCY = int(os.getenv("MAX_CONCURRENCY", "2"))
+HISTORY_LIMIT = int(os.getenv("HISTORY_LIMIT", "8"))
+SEM = asyncio.Semaphore(MAX_CONCURRENCY)
+MSG_KEEP = 24
+EVENT_KEEP = 400
+MEDIA_DIR = os.getenv("MEDIA_DIR", "mafa_cache")
+MEDIA_MAX_MB = int(os.getenv("MEDIA_MAX_MB", "25"))
+MEDIA_TTL = int(os.getenv("MEDIA_TTL", "1200"))
+os.makedirs(MEDIA_DIR, exist_ok=True)
+
+def gc_now():
+    try:
+        _gc.collect()
+    except Exception:
+        pass
+
+def ram_mb():
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return 0
+
+# ---------------- disk media cache ----------------
+def cleanup_media():
+    try:
+        now = time.time()
+        items = []
+        total = 0
+        for name in os.listdir(MEDIA_DIR):
+            p = os.path.join(MEDIA_DIR, name)
+            if not os.path.isfile(p):
+                continue
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if now - st.st_mtime > MEDIA_TTL:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+                continue
+            items.append((st.st_mtime, p, st.st_size))
+            total += st.st_size
+        cap = MEDIA_MAX_MB * 1024 * 1024
+        if total > cap:
+            for mt, p, sz in sorted(items):
+                try:
+                    os.remove(p)
+                    total -= sz
+                except OSError:
+                    pass
+                if total <= cap * 0.8:
+                    break
+    except Exception:
+        pass
+
+def drop_media(context, name):
+    key = context.user_data.pop(name + "_key", None)
+    if key:
+        try:
+            os.remove(os.path.join(MEDIA_DIR, os.path.basename(key)))
+        except OSError:
+            pass
+
+def save_media(context, uid, name, data):
+    drop_media(context, name)
+    cleanup_media()
+    key = f"{uid}_{name}_{secrets.token_hex(5)}"
+    with open(os.path.join(MEDIA_DIR, key), "wb") as f:
+        f.write(data)
+    context.user_data[name + "_key"] = key
+
+def load_media(context, name):
+    key = context.user_data.get(name + "_key")
+    if not key:
+        return None
+    p = os.path.join(MEDIA_DIR, os.path.basename(key))
+    try:
+        if os.path.exists(p):
+            with open(p, "rb") as f:
+                return f.read()
+    except Exception:
+        return None
+    return None
+
+# ---------------- DB trim (رم/دیسک) ----------------
+def _db_add_msg(self, uid, role, content):
+    self.x("INSERT INTO msgs(uid,role,content,ts) VALUES(?,?,?,?)",
+           (uid, role, content[:4000], now_iso()))
+    self.x("DELETE FROM msgs WHERE uid=? AND id NOT IN "
+           "(SELECT id FROM msgs WHERE uid=? ORDER BY id DESC LIMIT ?)",
+           (uid, uid, MSG_KEEP))
+DB.add_msg = _db_add_msg
+
+def _db_log(self, uid, kind, info=""):
+    self.x("INSERT INTO events(ts,uid,kind,info) VALUES(?,?,?,?)",
+           (now_iso(), uid, kind, str(info)[:200]))
+    self.x("DELETE FROM events WHERE id < COALESCE((SELECT MAX(id) FROM events),0) - ?",
+           (EVENT_KEEP,))
+DB.log = _db_log
+
+try:
+    db.c.execute("PRAGMA synchronous=NORMAL")
+    db.c.execute("PRAGMA cache_size=-1500")
+    db.commit()
+except Exception:
+    pass
+
+# ---------------- PIL: بستن تصاویر (نشتی رم) ----------------
+def make_gif_from_frames(frames_bytes, speed=120, size=512, zoom=True):
+    if not HAS_PIL:
+        raise RuntimeError("Pillow نصب نیست")
+    out = []
+    n = len(frames_bytes)
+    for i, b in enumerate(frames_bytes):
+        src = Image.open(io.BytesIO(b)).convert("RGB")
+        im = square_crop(src, int(size * 1.25))
+        src.close()
+        if zoom and n > 1:
+            f = 1.0 + 0.14 * (i / (n - 1))
+            w = int(size * f)
+            c = (im.width - w) // 2
+            im2 = im.crop((c, c, c + w, c + w))
+            im.close()
+            im = im2
+        out.append(im.resize((size, size), Image.LANCZOS))
+        im.close()
+    buf = io.BytesIO()
+    out[0].save(buf, "GIF", save_all=True, append_images=out[1:],
+                duration=speed, loop=0, optimize=True)
+    for im in out:
+        im.close()
+    del out
+    gc_now()
+    return buf.getvalue()
+
+def effect_gif(img_bytes, frames=10, speed=100, effect="zoom", size=512):
+    if not HAS_PIL:
+        raise RuntimeError("Pillow نصب نیست")
+    frames = max(4, min(24, int(frames)))
+    base = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    src = square_crop(base, int(size * 1.35))
+    base.close()
+    W = src.width
+    out = []
+    for i in range(frames):
+        t = i / max(frames - 1, 1)
+        if effect == "zoom":
+            w = int(size * (1.30 - 0.28 * t)); x = y = (W - w) // 2
+        elif effect == "pan":
+            w = int(size * 1.15); x = int((W - w) * t); y = (W - w) // 2
+        elif effect == "shake":
+            w = int(size * 1.15); cx = cy = (W - w) // 2
+            x = max(0, min(W - w, cx + int(9 * math.sin(i * 1.7))))
+            y = max(0, min(W - w, cy + int(9 * math.cos(i * 2.3))))
+        else:
+            w = int(size * 1.15); x = y = (W - w) // 2
+        fr = src.crop((x, y, x + w, y + w)).resize((size, size), Image.LANCZOS)
+        if effect == "pulse":
+            fr = ImageEnhance.Brightness(fr).enhance(0.85 + 0.30 * math.sin(2 * math.pi * t))
+        if effect == "hue":
+            fr = ImageEnhance.Color(fr).enhance(0.6 + 0.9 * t)
+        out.append(fr)
+    src.close()
+    buf = io.BytesIO()
+    out[0].save(buf, "GIF", save_all=True, append_images=out[1:],
+                duration=speed, loop=0, optimize=True)
+    for im in out:
+        im.close()
+    del out
+    gc_now()
+    return buf.getvalue()
+
+def webp_sticker(img_bytes):
+    if not HAS_PIL:
+        raise RuntimeError("Pillow نصب نیست")
+    im = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+    im.thumbnail((512, 512), Image.LANCZOS)
+    canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    canvas.paste(im, ((512 - im.width) // 2, (512 - im.height) // 2))
+    im.close()
+    res = None
+    for q in (92, 85, 78, 70, 60):
+        buf = io.BytesIO()
+        canvas.save(buf, "WEBP", quality=q)
+        res = buf.getvalue()
+        if buf.tell() <= 512 * 1024:
+            break
+    canvas.close()
+    gc_now()
+    return res
+
+def gif_first_frame(gif_bytes):
+    if not HAS_PIL:
+        raise RuntimeError("Pillow نصب نیست")
+    im = Image.open(io.BytesIO(gif_bytes))
+    im.seek(0)
+    buf = io.BytesIO()
+    im.convert("RGBA").save(buf, "PNG")
+    im.close()
+    return buf.getvalue()
+
+# ---------------- رسانه روی دیسک به‌جای RAM ----------------
+async def send_image_result(message, context, data, prompt):
+    save_media(context, message.chat_id, "last_img", data)
+    context.user_data["last_prompt"] = prompt
+    await message.reply_photo(
+        photo=data,
+        caption=f"🎨 {prompt[:700]}",
+        reply_markup=kb([
+            [("🎞 GIF کن", "img:gif"), ("🎭 استیکر کن", "img:st")],
+            [("🔄 دوباره", "img:again"), ("🧩 ۴ نسخه", "img:quad")],
+            [("🔙 منو", "m:main")],
+        ]),
+    )
+
+async def send_gif_result(message, context, data, caption):
+    save_media(context, message.chat_id, "last_gif", data)
+    await message.reply_animation(
+        animation=InputFile(data, filename="mafa.gif"),
+        caption=caption[:900],
+        reply_markup=kb([
+            [("📥 فایل GIF", "gif:dl"), ("🎭 استیکر متحرک", "gif:webm")],
+            [("🖼 استیکر ثابت", "gif:webp")],
+            [("🔙 منو", "m:main")],
+        ]),
+    )
+
+async def cb_gif_dl(update, context):
+    q = update.callback_query
+    data = load_media(context, "last_gif")
+    if not data:
+        await q.answer("اول یک GIF بساز", show_alert=True); return
+    await q.answer()
+    await q.message.reply_document(InputFile(data, filename="mafa.gif"), caption="📥 فایل GIF خام")
+
+async def cb_gif_webp(update, context):
+    q = update.callback_query
+    data = load_media(context, "last_gif")
+    if not data:
+        await q.answer("اول یک GIF بساز", show_alert=True); return
+    await q.answer("🎭 ساخت استیکر ثابت...")
+    try:
+        png = await asyncio.to_thread(gif_first_frame, data)
+        webp = await asyncio.to_thread(webp_sticker, png)
+        await q.message.reply_sticker(InputFile(webp, filename="mafa.webp"))
+    except Exception as e:
+        db.log(update.effective_user.id, "error", f"webp: {e}")
+    gc_now()
+
+async def cb_gif_webm(update, context):
+    q = update.callback_query
+    data = load_media(context, "last_gif")
+    if not data:
+        await q.answer("اول یک GIF بساز", show_alert=True); return
+    if not ffmpeg_ok():
+        await q.answer("استیکر متحرک نیاز به ffmpeg دارد؛ نسخه ثابت را بزن.", show_alert=True); return
+    await q.answer("🎭 ساخت استیکر متحرک...")
+    try:
+        webm = await webm_sticker(data)
+        await q.message.reply_sticker(InputFile(webm, filename="mafa.webm"))
+    except Exception as e:
+        db.log(update.effective_user.id, "error", f"webm: {e}")
+    gc_now()
+
+async def cb_img_gif(update, context):
+    q = update.callback_query
+    await q.answer()
+    data = load_media(context, "last_img")
+    if not data:
+        await q.message.reply_text("🎞 اول یک عکس بساز یا بفرست."); return
+    await gif_photo_flow(update, context, data)
+
+async def cb_img_st(update, context):
+    q = update.callback_query
+    await q.answer()
+    data = load_media(context, "last_img")
+    if not data:
+        await q.message.reply_text("🎭 اول یک عکس بساز یا بفرست."); return
+    await sticker_flow(update, context, img_bytes=data)
+
+async def cb_img_vision(update, context):
+    q = update.callback_query
+    data = load_media(context, "last_img")
+    if not data:
+        await q.answer("اول عکس بفرست", show_alert=True); return
+    await q.answer("👁 تحلیل...")
+    try:
+        out = await ai_vision(update.effective_user.id, data, "")
+        await send_long(q.message, out)
+    except Exception:
+        await escalate_to_support(update, context, "تحلیل عکس")
+    gc_now()
+
+# ---------------- انتقال خودکار RAM → دیسک ----------------
+_orig_on_message = on_message
+async def on_message(update, context):
+    try:
+        await _orig_on_message(update, context)
+    finally:
+        uid = update.effective_user.id if update.effective_user else 0
+        moved = False
+        for name in ("last_img", "last_gif"):
+            data = context.user_data.pop(name, None)
+            if data:
+                try:
+                    save_media(context, uid, name, data)
+                    moved = True
+                except Exception:
+                    pass
+        if moved:
+            gc_now()
+
+_orig_on_callback = on_callback
+async def on_callback(update, context):
+    try:
+        await _orig_on_callback(update, context)
+    except BadRequest as e:
+        if "not modified" in str(e).lower():
+            return
+        try:
+            await update.callback_query.message.reply_text(
+                "📋 منو:", reply_markup=main_kb(update.effective_user.id))
+        except Exception:
+            pass
+    except Exception as e:
+        try:
+            db.log(update.effective_user.id if update.effective_user else 0, "error", f"cb: {e}")
+        except Exception:
+            pass
+    finally:
+        moved = False
+        for name in ("last_img", "last_gif"):
+            data = context.user_data.pop(name, None)
+            if data:
+                try:
+                    save_media(context, update.effective_user.id, name, data)
+                    moved = True
+                except Exception:
+                    pass
+        if moved:
+            gc_now()
+
+# ---------------- رفع ۲ کرش قطعی ----------------
+async def game_quiz(update, context, pick=None):
+    uid = update.effective_user.id
+    g = db.game(uid, "quiz")
+    if pick is None or not g:
+        i = random.randrange(len(QUIZ))
+        db.setgame(uid, "quiz", {"i": i})
+        q, opts, _ = QUIZ[i]
+        rows = [[(o, f"quiz:{j}") for j, o in enumerate(opts[:2])],
+                [(o, f"quiz:{j + 2}") for j, o in enumerate(opts[2:])],
+                [("🔙", "m:games")]]
+        await _greply(update, f"🧠 {q}", kb(rows)); return
+    q, opts, correct = QUIZ[g["i"]]
+    ok = pick == correct
+    if ok:
+        db.x("UPDATE users SET coins=coins+10 WHERE id=?", (uid,))
+        await award(context, uid, xp=10)
+    db.delgame(uid, "quiz")
+    await _greply(update, "✅ درست! +10💰" if ok else f"❌ غلط. جواب: {opts[correct]}", back_kb())
+
+def safe_calc(expr):
+    e = norm(expr).replace("^", "**").replace("×", "*").replace("÷", "/").lower()
+    e = e.replace("pi", str(math.pi)).replace("π", str(math.pi))
+    if len(e) > 120 or not re.search(r"\d", e):
+        return None
+    try:
+        node = ast.parse(e, mode="eval")
+        for n in ast.walk(node):
+            if isinstance(n, ast.Call):
+                if not isinstance(n.func, ast.Name) or n.func.id not in CALC_FUNCS:
+                    return None
+            elif isinstance(n, ast.Name):
+                if n.id not in CALC_FUNCS and n.id != "e":
+                    return None
+            elif isinstance(n, ast.Pow):
+                if not isinstance(n.right, ast.Constant) or not isinstance(n.right.value, (int, float)) or abs(n.right.value) > 64:
+                    return None
+            elif isinstance(n, ast.Constant):
+                if not isinstance(n.value, (int, float)):
+                    return None
+            elif not isinstance(n, (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Add, ast.Sub,
+                                    ast.Mult, ast.Div, ast.Pow, ast.Mod, ast.FloorDiv,
+                                    ast.USub, ast.UAdd, ast.Load)):
+                return None
+        v = eval(compile(node, "<c>", "eval"), {"__builtins__": {}}, {**CALC_FUNCS, "e": math.e})
+        return round(v, 8) if isinstance(v, float) else v
+    except Exception:
+        return None
+
+# ---------------- حلقه سبک + جاروی رم ----------------
+async def checker_loop(app):
+    cycle = 0
+    while True:
+        try:
+            now = time.time()
+            for r in db.rows("SELECT * FROM reminders WHERE due<=? ORDER BY due LIMIT 50", (now,)):
+                icon = "💌 کپسول زمان از گذشته!" if r["kind"] == "capsule" else "⏰ یادآور!"
+                try:
+                    await app.bot.send_message(r["uid"], f"{icon}\n{r['text']}")
+                except Forbidden:
+                    db.x("UPDATE users SET blocked=1 WHERE id=?", (r["uid"],))
+                except Exception:
+                    pass
+                db.x("DELETE FROM reminders WHERE id=?", (r["id"],))
+            n = datetime.now(TEHRAN); t = today()
+            if n.hour == 8 and db.kv("last_daily") != t:
+                db.setkv("last_daily", t)
+                off = 0
+                while True:
+                    ids = db.rows("SELECT id FROM users WHERE blocked=0 AND banned=0 ORDER BY id LIMIT 200 OFFSET ?", (off,))
+                    if not ids:
+                        break
+                    for row in ids:
+                        if db.pref(row["id"], "daily", 0):
+                            try:
+                                await app.bot.send_message(row["id"], f"🌅 بسته صبحگاهی\n🔮 {random.choice(HAFEZ)[0]}\n💡 {random.choice(FACTS)}")
+                            except Forbidden:
+                                db.x("UPDATE users SET blocked=1 WHERE id=?", (row["id"],))
+                            except Exception:
+                                pass
+                            await asyncio.sleep(0.15)
+                    off += 200
+            cycle += 1
+            if cycle % 10 == 0:
+                cleanup_media()
+                db.x("DELETE FROM games WHERE ts < ?",
+                     ((datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds"),))
+                gc_now()
+                logging.info("🧹 RAM: %sMB", ram_mb())
+        except Exception as e:
+            logging.warning("checker: %s", e)
+        await asyncio.sleep(30)
+
+async def ram_sweeper(app):
+    while True:
+        await asyncio.sleep(600)
+        try:
+            cut30 = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat(timespec="seconds")
+            cut1h = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
+            db.x("DELETE FROM tmsgs WHERE ts < ?", (cut30,))
+            db.x("DELETE FROM rmap WHERE mid NOT IN (SELECT mid FROM rmap ORDER BY mid DESC LIMIT 500)")
+            active = {r["id"] for r in db.rows("SELECT id FROM users WHERE last_seen > ?", (cut1h,))}
+            for uid in list(app.user_data.keys()):
+                if uid not in active:
+                    app.user_data.pop(uid, None)
+            locks = app.bot_data.get("locks", {})
+            for uid in list(locks.keys()):
+                if uid not in active and not locks[uid].locked():
+                    locks.pop(uid, None)
+            cleanup_media()
+            gc_now()
+            logging.info("🧹 جارو | RAM: %sMB | users: %s", ram_mb(), len(app.user_data))
+        except Exception as e:
+            logging.warning("sweeper: %s", e)
+
+# ---------------- دستورات جدید ----------------
+async def cmd_ram(update, context):
+    if not db.is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ فقط ادمین."); return
+    try:
+        cache_n = len([n for n in os.listdir(MEDIA_DIR) if os.path.isfile(os.path.join(MEDIA_DIR, n))])
+    except Exception:
+        cache_n = 0
+    await update.effective_message.reply_text(
+        f"🧠 RAM: {ram_mb()}MB / 128MB\n"
+        f"⚙️ همزمانی: {MAX_CONCURRENCY}\n"
+        f"💾 فایل کش: {cache_n}\n"
+        f"👥 user_data: {len(context.application.user_data)}\n"
+        f"⏱ {uptime_text()}")
+
+async def cmd_clean(update, context):
+    if not db.is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ فقط ادمین."); return
+    cleanup_media()
+    gc_now()
+    await update.effective_message.reply_text(f"🧹 پاکسازی شد.\n🧠 RAM: {ram_mb()}MB")
+
+# ---------------- INIT / SHUTDOWN / MAIN ----------------
+async def post_init(app):
+    global HTTP, BOT_USERNAME_CACHE
+    HTTP = httpx.AsyncClient(
+        timeout=httpx.Timeout(120.0, connect=20.0),
+        limits=httpx.Limits(max_connections=10, max_keepalive_connections=5, keepalive_expiry=30),
+        follow_redirects=True,
+    )
+    cleanup_media()
+    me = await app.bot.get_me()
+    BOT_USERNAME_CACHE = me.username or ""
+    if db.get(ADMIN_ID):
+        db.set_admin(ADMIN_ID, True)
+    else:
+        db.x("INSERT OR IGNORE INTO users(id,name,joined,last_seen,is_admin) VALUES(?,?,?,?,1)",
+             (ADMIN_ID, "ADMIN", now_iso(), now_iso()))
+    await app.bot.set_my_commands([
+        BotCommand("start", "منو"), BotCommand("support", "پشتیبانی"), BotCommand("imagine", "ساخت عکس"),
+        BotCommand("gif", "ساخت GIF"), BotCommand("say", "تبدیل به صدا"), BotCommand("games", "بازی‌ها"),
+        BotCommand("tools", "ابزارها"), BotCommand("profile", "پروفایل"), BotCommand("daily", "جایزه"),
+        BotCommand("help", "راهنما"), BotCommand("clear", "پاک‌کردن حافظه"), BotCommand("id", "شناسه"),
+        BotCommand("ram", "مصرف رم"), BotCommand("admin", "مدیریت"),
+    ])
+    logging.info("🧩 PIL=%s | ffmpeg=%s | RAM=%sMB", HAS_PIL, ffmpeg_ok(), ram_mb())
+    port = int(os.getenv("PORT", "0"))
+    if port:
+        async def health(rdr, w):
+            try:
+                await rdr.read(1024)
+                w.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                await w.drain()
+            except Exception:
+                pass
+            finally:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+        app.bot_data["health"] = await asyncio.start_server(health, "0.0.0.0", port)
+    app.bot_data["checker"] = app.create_task(checker_loop(app))
+    app.bot_data["sweeper"] = app.create_task(ram_sweeper(app))
+    await notify_admin_simple(app, f"🤖 {BOT_NAME} روشن شد (نسخه سبک) | RAM: {ram_mb()}MB | {now_fa()}")
+
+async def post_shutdown(app):
+    global HTTP
+    for k in ("checker", "sweeper"):
+        t = app.bot_data.get(k)
+        if t:
+            t.cancel()
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+    hs = app.bot_data.get("health")
+    if hs:
+        hs.close()
+        try:
+            await hs.wait_closed()
+        except Exception:
+            pass
+    if HTTP:
+        await HTTP.aclose()
+        HTTP = None
+    try:
+        db.c.close()
+    except Exception:
+        pass
+
+def main():
+    app = (Application.builder()
+           .token(TOKEN)
+           .concurrent_updates(int(os.getenv("CONCURRENT_UPDATES", "6")))
+           .post_init(post_init)
+           .post_shutdown(post_shutdown)
+           .build())
+    n = 0
+    for name, fn in list(globals().items()):
+        if name.startswith("cmd_") and name != "cmd_unknown" and asyncio.iscoroutinefunction(fn):
+            app.add_handler(CommandHandler(name[4:], fn))
+            n += 1
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(ChatMemberHandler(on_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND & ~filters.StatusUpdate.ALL, on_message))
+    app.add_handler(MessageHandler(filters.COMMAND, cmd_unknown))
+    app.add_error_handler(on_error)
+    logging.info("🚀 %s %s | %s commands | RAM patch active", BOT_NAME, BOT_VERSION, n)
+    app.run_polling(
+        allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY, Update.MY_CHAT_MEMBER],
+        drop_pending_updates=True,
     )
 
 if __name__ == "__main__":
