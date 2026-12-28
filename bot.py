@@ -5048,7 +5048,173 @@ _gt_prev_init = post_init
 async def post_init(app):
     await _gt_prev_init(app)
     app.add_handler(MessageHandler(filters.ChatType.GROUPS, on_group), group=-3)
-    logging.info("💬 GROUP TALK PRO active")
+    logging.info("💬 GROUP TALK PRO active")# ============================================================
+# 🛡 BLOCK S2 — SHIELD + GROUP TALK v2  (آخرِ همه بلوک‌ها)
+# ============================================================
+db.c.executescript("""
+CREATE TABLE IF NOT EXISTS groups(id INTEGER PRIMARY KEY, title TEXT, s TEXT DEFAULT '{}', added TEXT, active INTEGER DEFAULT 1);
+""")
+db.commit()
+
+_S2_CACHE = {}
+
+def _s2_get(gid):
+    now = time.time()
+    c = _S2_CACHE.get(gid)
+    if c and now - c[0] < 30:
+        return c[1]
+    row = db.one("SELECT s FROM groups WHERE id=?", (gid,))
+    try:
+        d = json.loads(row) if row else {}
+    except Exception:
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    d.setdefault("talk", 1)
+    if len(_S2_CACHE) > 300:
+        _S2_CACHE.clear()
+    _S2_CACHE[gid] = (now, d)
+    return d
+
+def _s2_set(gid, **kw):
+    db.x("INSERT OR IGNORE INTO groups(id,title,added) VALUES(?,?,?)", (gid, "", now_iso()))
+    d = dict(_s2_get(gid)); d.update(kw)
+    db.x("UPDATE groups SET s=? WHERE id=?", (json.dumps(d, ensure_ascii=False), gid))
+    _S2_CACHE.pop(gid, None)
+
+def _s2_log(tag, e):
+    try:
+        db.log(0, "error", f"{tag}: {type(e).__name__}: {str(e)[:150]}")
+    except Exception:
+        pass
+    try:
+        logging.exception("S2 %s", tag, exc_info=e)
+    except Exception:
+        pass
+
+async def cmd_gver(update, context):
+    await update.effective_message.reply_text(
+        "🛡 SHIELD v2 فعال | گروه‌ها: " + str(db.one("SELECT COUNT(*) FROM groups") or 0))
+
+def _s2_addressed(m, context):
+    t = (m.text or m.caption or "")
+    if not t:
+        return None
+    rm = m.reply_to_message
+    if rm and rm.from_user and rm.from_user.id == context.bot.id:
+        return t
+    un = (BOT_USERNAME_CACHE or "").lower()
+    if un and ("@" + un) in t.lower():
+        return re.sub(r"@" + re.escape(un), "", t, flags=re.I).strip()
+    mm = re.match(r"^\s*(مافا|mafa|ربات|بات|bot)\b[,:\s]*(.*)$", t, re.I | re.S)
+    if mm:
+        return mm[2].strip() or t
+    return None
+
+async def _s2_ai(m, context, q):
+    w = None
+    try:
+        w = await m.reply_text("🧠 ...")
+    except Exception:
+        w = None
+    try:
+        sys = (f"تو {BOT_NAME} هستی و در گروه «{m.chat.title or ''}» گفت‌وگو می‌کنی. "
+               "به زبان کاربر، کوتاه و دقیق و مفید جواب بده (حداکثر ۸ خط). بدون حاشیه و تکرار. "
+               "کد در بلوک مارک‌داون. اگر مطمئن نیستی صادقانه بگو.")
+        out = await ai_raw([{"role": "system", "content": sys},
+                            {"role": "user", "content": q}], 900)
+        if w:
+            await safe_delete(w)
+        await send_long(m, out)
+    except Exception as e:
+        if w:
+            await safe_delete(w)
+        _s2_log("gtalk", e)
+
+if "on_group" in globals():
+    _s2_prev_group = globals()["on_group"]
+else:
+    async def _s2_prev_group(update, context):
+        return
+
+async def on_group(update, context):
+    m = update.effective_message
+    if not m or m.chat.type not in ("group", "supergroup"):
+        return
+    gid = m.chat.id
+    try:
+        db.x("INSERT OR IGNORE INTO groups(id,title,added) VALUES(?,?,?)",
+             (gid, m.chat.title or "", now_iso()))
+    except Exception:
+        pass
+    usr = update.effective_user
+    uid = usr.id if usr else 0
+    t = (m.text or m.caption or "").strip()
+    try:
+        if t.startswith("/"):
+            parts = t.split()
+            cmd = parts[0][1:].split("@")[0].lower()
+            arg = t[len(parts[0]):].strip()
+            if cmd == "talk":
+                val = {"off": 0, "0": 0, "on": 1, "1": 1, "all": 2, "2": 2}.get(arg.lower(), 1)
+                _s2_set(gid, talk=val)
+                await m.reply_text("💬 حالت: " + {0: "خاموش 🔇", 1: "فقط خطاب 🙋", 2: "همه 💬"}[val])
+                return
+            if cmd == "ai":
+                if arg:
+                    await _s2_ai(m, context, arg)
+                else:
+                    await m.reply_text("🧠 /ai سؤال")
+                return
+            await _s2_prev_group(update, context)
+            return
+        if not usr or usr.is_bot:
+            await _s2_prev_group(update, context); return
+        mode = int(_s2_get(gid).get("talk", 1))
+        q = _s2_addressed(m, context)
+        if q:
+            await _s2_ai(m, context, q)
+            return
+        if mode == 2 and t:
+            await _s2_ai(m, context, t)
+            return
+        if mode == 0:
+            return
+        await _s2_prev_group(update, context)
+    except Exception as e:
+        _s2_log("group", e)
+
+_s2_prev_msg = on_message
+async def on_message(update, context):
+    try:
+        await _s2_prev_msg(update, context)
+    except Exception as e:
+        _s2_log("msg", e)
+        if update.effective_message and update.effective_message.chat.type == "private":
+            try:
+                await update.effective_message.reply_text("⚠️ خطا: " + str(e)[:120])
+            except Exception:
+                pass
+
+_s2_prev_cb = on_callback
+async def on_callback(update, context):
+    try:
+        await _s2_prev_cb(update, context)
+    except Exception as e:
+        _s2_log("cb", e)
+
+_s2_prev_member = on_member
+async def on_member(update, context):
+    try:
+        await _s2_prev_member(update, context)
+    except Exception as e:
+        _s2_log("member", e)
+
+_s2_prev_init = post_init
+async def post_init(app):
+    await _s2_prev_init(app)
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS, on_group), group=-5)
+    logging.info("🛡 SHIELD v2 + group talk active")
 
 if __name__ == "__main__":
     main()
