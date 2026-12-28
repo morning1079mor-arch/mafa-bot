@@ -5426,6 +5426,461 @@ async def post_init(app):
     app.add_handler(CommandHandler("brain", cmd_brain))
     app.add_handler(CommandHandler("talk", cmd_talk))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS, on_group_talk), group=-10)
-    logging.info("🧠 BRAIN + 💬 GROUP active")
+    logging.info("🧠 BRAIN + 💬 GROUP active")# ============================================================
+# 🏁 MASTER BLOCK — بالاتر از دو خط آخر
+# ============================================================
+import gc as _gc
+
+DAILY_LIMIT = 0
+COOLDOWN_SECONDS = 0.0
+HISTORY_LIMIT = 8
+MAX_CONCURRENCY = 2
+SEM = asyncio.Semaphore(MAX_CONCURRENCY)
+MSG_KEEP = 24
+EVENT_KEEP = 400
+MEDIA_DIR = os.getenv("MEDIA_DIR", "mafa_cache")
+MEDIA_MAX_MB = 25
+MEDIA_TTL = 1200
+os.makedirs(MEDIA_DIR, exist_ok=True)
+
+def gc_now():
+    try:
+        _gc.collect()
+    except Exception:
+        pass
+
+def ram_mb():
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return 0
+
+def cleanup_media():
+    try:
+        now = time.time(); items = []; total = 0
+        for name in os.listdir(MEDIA_DIR):
+            p = os.path.join(MEDIA_DIR, name)
+            if not os.path.isfile(p):
+                continue
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if now - st.st_mtime > MEDIA_TTL:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+                continue
+            items.append((st.st_mtime, p, st.st_size)); total += st.st_size
+        cap = MEDIA_MAX_MB * 1024 * 1024
+        if total > cap:
+            for mt, p, sz in sorted(items):
+                try:
+                    os.remove(p); total -= sz
+                except OSError:
+                    pass
+                if total <= cap * 0.8:
+                    break
+    except Exception:
+        pass
+
+def drop_media(context, name):
+    key = context.user_data.pop(name + "_key", None)
+    if key:
+        try:
+            os.remove(os.path.join(MEDIA_DIR, os.path.basename(key)))
+        except OSError:
+            pass
+
+def save_media(context, uid, name, data):
+    drop_media(context, name); cleanup_media()
+    key = f"{uid}_{name}_{secrets.token_hex(5)}"
+    with open(os.path.join(MEDIA_DIR, key), "wb") as f:
+        f.write(data)
+    context.user_data[name + "_key"] = key
+
+def load_media(context, name):
+    key = context.user_data.get(name + "_key")
+    if not key:
+        return None
+    p = os.path.join(MEDIA_DIR, os.path.basename(key))
+    try:
+        if os.path.exists(p):
+            with open(p, "rb") as f:
+                return f.read()
+    except Exception:
+        return None
+    return None
+
+def _db_add_msg(self, uid, role, content):
+    self.x("INSERT INTO msgs(uid,role,content,ts) VALUES(?,?,?,?)", (uid, role, content[:4000], now_iso()))
+    self.x("DELETE FROM msgs WHERE uid=? AND id NOT IN (SELECT id FROM msgs WHERE uid=? ORDER BY id DESC LIMIT ?)", (uid, uid, MSG_KEEP))
+DB.add_msg = _db_add_msg
+
+def _db_log(self, uid, kind, info=""):
+    self.x("INSERT INTO events(ts,uid,kind,info) VALUES(?,?,?,?)", (now_iso(), uid, kind, str(info)[:200]))
+    self.x("DELETE FROM events WHERE id < COALESCE((SELECT MAX(id) FROM events),0) - ?", (EVENT_KEEP,))
+DB.log = _db_log
+
+try:
+    db.c.execute("PRAGMA synchronous=NORMAL")
+    db.c.execute("PRAGMA cache_size=-1500")
+    db.commit()
+except Exception:
+    pass
+
+async def send_image_result(message, context, data, prompt):
+    save_media(context, message.chat_id, "last_img", data)
+    context.user_data["last_prompt"] = prompt
+    await message.reply_photo(photo=data, caption=f"🎨 {prompt[:700]}", reply_markup=kb([
+        [("🎞 GIF کن", "img:gif"), ("🎭 استیکر کن", "img:st")],
+        [("🔄 دوباره", "img:again"), ("🧩 ۴ نسخه", "img:quad")],
+        [("🔙 منو", "m:main")]]))
+
+async def send_gif_result(message, context, data, caption):
+    save_media(context, message.chat_id, "last_gif", data)
+    await message.reply_animation(animation=InputFile(data, filename="mafa.gif"), caption=caption[:900], reply_markup=kb([
+        [("📥 فایل GIF", "gif:dl"), ("🎭 استیکر متحرک", "gif:webm")],
+        [("🖼 استیکر ثابت", "gif:webp")],
+        [("🔙 منو", "m:main")]]))
+
+async def cb_gif_dl(update, context):
+    q = update.callback_query; data = load_media(context, "last_gif")
+    if not data:
+        await q.answer("اول یک GIF بساز", show_alert=True); return
+    await q.answer()
+    await q.message.reply_document(InputFile(data, filename="mafa.gif"), caption="📥 فایل GIF خام")
+
+async def cb_gif_webp(update, context):
+    q = update.callback_query; data = load_media(context, "last_gif")
+    if not data:
+        await q.answer("اول یک GIF بساز", show_alert=True); return
+    await q.answer("🎭 ساخت استیکر...")
+    try:
+        png = gif_first_frame(data)
+        webp = await asyncio.to_thread(webp_sticker, png)
+        await q.message.reply_sticker(InputFile(webp, filename="mafa.webp"))
+    except Exception:
+        pass
+    gc_now()
+
+async def cb_gif_webm(update, context):
+    q = update.callback_query; data = load_media(context, "last_gif")
+    if not data:
+        await q.answer("اول یک GIF بساز", show_alert=True); return
+    if not ffmpeg_ok():
+        await q.answer("ffmpeg لازم است", show_alert=True); return
+    await q.answer("🎭 ساخت استیکر متحرک...")
+    try:
+        webm = await webm_sticker(data)
+        await q.message.reply_sticker(InputFile(webm, filename="mafa.webm"))
+    except Exception:
+        pass
+    gc_now()
+
+async def cb_img_gif(update, context):
+    q = update.callback_query; await q.answer()
+    data = load_media(context, "last_img")
+    if not data:
+        await q.message.reply_text("🎞 اول عکس بساز یا بفرست."); return
+    await gif_photo_flow(update, context, data)
+
+async def cb_img_st(update, context):
+    q = update.callback_query; await q.answer()
+    data = load_media(context, "last_img")
+    if not data:
+        await q.message.reply_text("🎭 اول عکس بساز یا بفرست."); return
+    await sticker_flow(update, context, img_bytes=data)
+
+async def cb_img_vision(update, context):
+    q = update.callback_query; data = load_media(context, "last_img")
+    if not data:
+        await q.answer("اول عکس بفرست", show_alert=True); return
+    await q.answer("👁 تحلیل...")
+    try:
+        out = await ai_vision(update.effective_user.id, data, "")
+        await send_long(q.message, out)
+    except Exception:
+        pass
+    gc_now()
+
+# ---------------- مغز (GitHub) ----------------
+try:
+    if not BRAIN_URL:
+        BRAIN_URL = "https://raw.githubusercontent.com/morning1079mor-arch/mafa-bot-Dita-/main/brain.json"
+except NameError:
+    BRAIN_URL = "https://raw.githubusercontent.com/morning1079mor-arch/mafa-bot-Dita-/main/brain.json"
+BRAIN_PATH = "brain_cache.json"
+BRAIN = {}
+
+async def brain_fetch():
+    global BRAIN
+    if not BRAIN_URL:
+        return False
+    try:
+        r = await _http().get(BRAIN_URL, timeout=20, follow_redirects=True)
+        if r.status_code != 200 or len(r.content) > 300000:
+            return False
+        d = r.json()
+        if not isinstance(d, dict):
+            return False
+        BRAIN = d
+        with open(BRAIN_PATH, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        return True
+    except Exception:
+        return False
+
+def brain_get(k, default=None):
+    v = BRAIN.get(k, default)
+    return default if v is None else v
+
+async def brain_loop(app):
+    while True:
+        await asyncio.sleep(900)
+        await brain_fetch()
+
+async def cmd_brain(update, context):
+    if not db.is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ فقط ادمین."); return
+    if context.args and context.args[0].lower() == "reload":
+        ok = await brain_fetch()
+        await update.effective_message.reply_text("🧠 " + ("✅ آپدیت شد" if ok else "❌ نشد"))
+        return
+    await update.effective_message.reply_text(
+        f"🧠 Brain\n🔗 مخزن: {'✅ وصل' if BRAIN_URL else '❌'}\n📦 نسخه: {BRAIN.get('version', '—')}\n/brain reload")
+
+_ar_prev = ai_raw
+async def ai_raw(msgs, max_tokens=1400, model=None, temperature=0.7):
+    rules = brain_get("chat_rules", "")
+    try:
+        if rules and msgs and msgs[0].get("role") == "system":
+            c = msgs[0].get("content")
+            if isinstance(c, str) and BOT_NAME in c:
+                msgs = [dict(msgs[0])] + list(msgs[1:])
+                msgs[0]["content"] = c + "\n" + str(rules)
+    except Exception:
+        pass
+    return await _ar_prev(msgs, max_tokens, model, temperature)
+
+# ---------------- گروه ----------------
+if not db.one("SELECT name FROM sqlite_master WHERE type='table' AND name='groups'"):
+    db.c.execute("CREATE TABLE groups(id INTEGER PRIMARY KEY, title TEXT, s TEXT DEFAULT '{}', added TEXT, active INTEGER DEFAULT 1)")
+    db.c.commit()
+else:
+    _mc = [r[1] for r in db.c.execute("PRAGMA table_info(groups)").fetchall()]
+    for _n, _d in (("title", "TEXT"), ("s", "TEXT DEFAULT '{}'"), ("added", "TEXT"), ("active", "INTEGER DEFAULT 1")):
+        if _n not in _mc:
+            try:
+                db.c.execute("ALTER TABLE groups ADD COLUMN %s %s" % (_n, _d))
+            except Exception:
+                pass
+    db.c.commit()
+
+_F_C = {}
+
+def _f_get(gid):
+    now = time.time()
+    c = _F_C.get(gid)
+    if c and now - c[0] < 30:
+        return c[1]
+    row = db.one("SELECT s FROM groups WHERE id=?", (gid,))
+    try:
+        d = json.loads(row) if row else {}
+    except Exception:
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    d.setdefault("talk", 1)
+    if len(_F_C) > 300:
+        _F_C.clear()
+    _F_C[gid] = (now, d)
+    return d
+
+def _f_set(gid, **kw):
+    db.x("INSERT OR IGNORE INTO groups(id,title,added) VALUES(?,?,?)", (gid, "", now_iso()))
+    d = dict(_f_get(gid)); d.update(kw)
+    db.x("UPDATE groups SET s=? WHERE id=?", (json.dumps(d, ensure_ascii=False), gid))
+    _F_C.pop(gid, None)
+
+def _f_addr(m, context):
+    t = (m.text or m.caption or "")
+    if not t:
+        return None
+    rm = m.reply_to_message
+    if rm and rm.from_user and rm.from_user.id == context.bot.id:
+        return t
+    un = (BOT_USERNAME_CACHE or "").lower()
+    if un and ("@" + un) in t.lower():
+        return re.sub(r"@" + re.escape(un), "", t, flags=re.I).strip()
+    mm = re.match(r"^\s*(مافا|mafa|ربات|بات|bot)\b[,:\s]*(.*)$", t, re.I | re.S)
+    if mm:
+        return mm[2].strip() or t
+    return None
+
+async def _f_ai(m, context, q):
+    if not q:
+        return
+    w = None
+    try:
+        w = await m.reply_text("🧠 ...")
+    except Exception:
+        w = None
+    try:
+        sys = (f"تو {BOT_NAME} هستی و در گروه «{m.chat.title or ''}» گفت‌وگو می‌کنی. "
+               "به زبان کاربر، کوتاه و دقیق جواب بده (حداکثر ۸ خط). بدون حاشیه. اگر مطمئن نیستی صادقانه بگو.")
+        out = await ai_raw([{"role": "system", "content": sys}, {"role": "user", "content": q}], 900)
+        if w:
+            await safe_delete(w)
+        await send_long(m, out)
+    except Exception:
+        if w:
+            await safe_delete(w)
+
+def _f_filter(update):
+    m = update.effective_message
+    if not m or update.edited_message:
+        return False
+    if m.chat.type not in ("group", "supergroup"):
+        return False
+    if m.new_chat_members or m.left_chat_member:
+        return False
+    t = (m.text or "")
+    if t.startswith("/"):
+        return t[1:].split("@")[0].split()[0].lower() in ("talk", "ai", "ram")
+    return True
+
+async def on_group_final(update, context):
+    m = update.effective_message
+    gid = m.chat.id
+    usr = update.effective_user
+    uid = usr.id if usr else 0
+    t = (m.text or m.caption or "").strip()
+    try:
+        db.x("INSERT OR IGNORE INTO groups(id,title,added) VALUES(?,?,?)", (gid, m.chat.title or "", now_iso()))
+    except Exception:
+        pass
+    try:
+        if t.startswith("/"):
+            parts = t.split()
+            cmd = parts[0][1:].split("@")[0].lower()
+            arg = t[len(parts[0]):].strip()
+            if cmd == "talk":
+                val = {"off": 0, "0": 0, "on": 1, "1": 1, "all": 2, "2": 2}.get(arg.lower(), 1)
+                _f_set(gid, talk=val)
+                await m.reply_text("💬 حالت: " + {0: "خاموش 🔇", 1: "فقط خطاب 🙋", 2: "همه 💬"}[val])
+                return
+            if cmd == "ai":
+                if arg:
+                    await _f_ai(m, context, arg)
+                else:
+                    await m.reply_text("🧠 /ai سؤال")
+                return
+            return
+        if not usr or usr.is_bot:
+            return
+        mode = int(_f_get(gid).get("talk", 1))
+        q = _f_addr(m, context)
+        if q:
+            await _f_ai(m, context, q); return
+        if mode == 2 and t:
+            await _f_ai(m, context, t); return
+    except Exception:
+        pass
+
+# ---------------- سپر + انتقال RAM→دیسک ----------------
+_m_prev = on_message
+async def on_message(update, context):
+    try:
+        await _m_prev(update, context)
+    except Exception as e:
+        try:
+            db.log(0, "error", f"msg: {type(e).__name__}: {str(e)[:120]}")
+        except Exception:
+            pass
+        if update.effective_message and update.effective_message.chat.type == "private":
+            try:
+                await update.effective_message.reply_text("⚠️ خطا: " + str(e)[:120])
+            except Exception:
+                pass
+    finally:
+        uid = update.effective_user.id if update.effective_user else 0
+        moved = False
+        for name in ("last_img", "last_gif"):
+            data = context.user_data.pop(name, None)
+            if data:
+                try:
+                    save_media(context, uid, name, data); moved = True
+                except Exception:
+                    pass
+        if moved:
+            gc_now()
+
+_cb_prev = on_callback
+async def on_callback(update, context):
+    try:
+        await _cb_prev(update, context)
+    except Exception as e:
+        try:
+            db.log(0, "error", f"cb: {type(e).__name__}: {str(e)[:120]}")
+        except Exception:
+            pass
+
+_mb_prev = on_member
+async def on_member(update, context):
+    try:
+        await _mb_prev(update, context)
+    except Exception as e:
+        try:
+            db.log(0, "error", f"member: {type(e).__name__}: {str(e)[:120]}")
+        except Exception:
+            pass
+
+async def cmd_ram(update, context):
+    if not db.is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ فقط ادمین."); return
+    n = len([x for x in os.listdir(MEDIA_DIR) if os.path.isfile(os.path.join(MEDIA_DIR, x))])
+    await update.effective_message.reply_text(f"🧠 RAM: {ram_mb()}MB | همزمانی: {MAX_CONCURRENCY} | کش: {n}")
+
+# ---------------- راه‌اندازی ----------------
+_pi_prev = post_init
+async def post_init(app):
+    global HTTP
+    await _pi_prev(app)
+    try:
+        old = HTTP
+        HTTP = httpx.AsyncClient(timeout=httpx.Timeout(120, connect=20),
+                                 limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+                                 follow_redirects=True)
+        if old:
+            await old.aclose()
+    except Exception:
+        pass
+    await brain_fetch()
+    app.bot_data["brain_task"] = app.create_task(brain_loop(app))
+    app.add_handler(MessageHandler(_f_filter, on_group_final), group=-100)
+    logging.info("🏁 MASTER ready | RAM %sMB", ram_mb())
+
+def main():
+    app = (Application.builder().token(TOKEN)
+           .concurrent_updates(6)
+           .post_init(post_init).post_shutdown(post_shutdown).build())
+    n = 0
+    for name, fn in list(globals().items()):
+        if name.startswith("cmd_") and name != "cmd_unknown" and asyncio.iscoroutinefunction(fn):
+            app.add_handler(CommandHandler(name[4:], fn)); n += 1
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(ChatMemberHandler(on_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND & ~filters.StatusUpdate.ALL, on_message))
+    app.add_handler(MessageHandler(filters.COMMAND, cmd_unknown))
+    app.add_error_handler(on_error)
+    logging.info("🚀 MASTER | %s commands", n)
+    app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY, Update.MY_CHAT_MEMBER],
+                    drop_pending_updates=True)
 if __name__ == "__main__":
     main()
