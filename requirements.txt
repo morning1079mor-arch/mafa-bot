@@ -1,4 +1,4 @@
 python-telegram-bot==21.6
-Pillow>=10.0.0
-# اختیاری برای صدای فارسی رایگان:
-# edge-tts>=7.0.0
+httpx~=0.27.2
+Pillow>=10.4.0
+edge-tts>=7.3.0
