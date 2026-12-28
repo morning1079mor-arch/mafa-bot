@@ -4805,7 +4805,32 @@ _h_prev_init = post_init
 async def post_init(app):
     await _h_prev_init(app)
     app.add_handler(MessageHandler(filters.ChatType.GROUPS, on_group), group=-2)
-    logging.info("💬 group talk + editable help active")
+    logging.info("💬 group talk + editable help active")# ============================================================
+# 🛡 BLOCK FIX — GROUP CRASH GUARD
+# ============================================================
+_guard_prev_group = on_group
+async def on_group(update, context):
+    try:
+        await _guard_prev_group(update, context)
+    except Exception as e:
+        try:
+            db.log(0, "error", f"group: {type(e).__name__}: {e}")
+        except Exception:
+            pass
+        try:
+            logging.exception("GROUP ERR", exc_info=e)
+        except Exception:
+            pass
+
+_guard_prev_member = on_member
+async def on_member(update, context):
+    try:
+        await _guard_prev_member(update, context)
+    except Exception as e:
+        try:
+            db.log(0, "error", f"member: {type(e).__name__}: {e}")
+        except Exception:
+            pass
 
 if __name__ == "__main__":
     main()
