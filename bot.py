@@ -5214,7 +5214,33 @@ _s2_prev_init = post_init
 async def post_init(app):
     await _s2_prev_init(app)
     app.add_handler(MessageHandler(filters.ChatType.GROUPS, on_group), group=-5)
-    logging.info("🛡 SHIELD v2 + group talk active")
+    logging.info("🛡 SHIELD v2 + group talk active")# ============================================================
+# 🩹 DB MIGRATION — تعمیر ستون‌های جدول groups (یک‌بار موقع بالا آمدن)
+# ============================================================
+try:
+    _cols = [r[1] for r in db.c.execute("PRAGMA table_info(groups)").fetchall()]
+except Exception:
+    _cols = []
+if not _cols:
+    db.c.execute(
+        "CREATE TABLE groups(id INTEGER PRIMARY KEY, title TEXT, "
+        "s TEXT DEFAULT '{}', added TEXT, active INTEGER DEFAULT 1)"
+    )
+else:
+    for _n, _d in (("title", "TEXT"), ("s", "TEXT DEFAULT '{}'"),
+                   ("added", "TEXT"), ("active", "INTEGER DEFAULT 1")):
+        if _n not in _cols:
+            try:
+                db.c.execute("ALTER TABLE groups ADD COLUMN %s %s" % (_n, _d))
+            except Exception:
+                pass
+db.c.execute(
+    "CREATE TABLE IF NOT EXISTS gwarns(gid INTEGER, uid INTEGER, "
+    "n INTEGER DEFAULT 0, ts TEXT, PRIMARY KEY(gid,uid))"
+)
+db.c.commit()
+logging.info("🩹 groups schema ok: %s",
+             [r[1] for r in db.c.execute("PRAGMA table_info(groups)").fetchall()])
 
 if __name__ == "__main__":
     main()
