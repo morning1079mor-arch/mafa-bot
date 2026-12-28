@@ -4830,7 +4830,225 @@ async def on_member(update, context):
         try:
             db.log(0, "error", f"member: {type(e).__name__}: {e}")
         except Exception:
+            pass# ============================================================
+# 💬 BLOCK T — GROUP TALK PRO (جایگزین نهایی گفت‌وگوی گروه)
+# ============================================================
+db.c.executescript("""
+CREATE TABLE IF NOT EXISTS groups(id INTEGER PRIMARY KEY, title TEXT, s TEXT DEFAULT '{}', added TEXT, active INTEGER DEFAULT 1);
+""")
+db.commit()
+
+_GT_CACHE = {}
+_GT_RING = {}
+
+def _gt_get(gid):
+    now = time.time()
+    c = _GT_CACHE.get(gid)
+    if c and now - c[0] < 30:
+        return c[1]
+    row = db.one("SELECT s FROM groups WHERE id=?", (gid,))
+    try:
+        d = json.loads(row) if row else {}
+    except Exception:
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    d.setdefault("talk", 1)
+    if len(_GT_CACHE) > 300:
+        _GT_CACHE.clear()
+    _GT_CACHE[gid] = (now, d)
+    return d
+
+def _gt_set(gid, **kw):
+    db.x("INSERT OR IGNORE INTO groups(id,title,added) VALUES(?,?,?)", (gid, "", now_iso()))
+    d = dict(_gt_get(gid))
+    d.update(kw)
+    db.x("UPDATE groups SET s=? WHERE id=?", (json.dumps(d, ensure_ascii=False), gid))
+    _GT_CACHE.pop(gid, None)
+
+def _gt_ring(gid, name, text):
+    r = _GT_RING.setdefault(gid, [])
+    r.append((name, text))
+    del r[:-6]
+    if len(_GT_RING) > 150:
+        for k in list(_GT_RING.keys())[:60]:
+            _GT_RING.pop(k, None)
+
+def _gt_addressed(m, context):
+    t = (m.text or m.caption or "")
+    if not t:
+        return None
+    rm = m.reply_to_message
+    if rm and rm.from_user and rm.from_user.id == context.bot.id:
+        return t
+    un = (BOT_USERNAME_CACHE or "").lower()
+    if un and ("@" + un) in t.lower():
+        return re.sub(r"@" + re.escape(un), "", t, flags=re.I).strip()
+    mm = re.match(r"^\s*(مافا|mafa|ربات|بات|bot)\b[,:\s]*(.*)$", t, re.I | re.S)
+    if mm:
+        return mm[2].strip() or t
+    return None
+
+async def _gt_is_admin(context, gid, uid):
+    if uid == ADMIN_ID:
+        return True
+    try:
+        cm = await context.bot.get_chat_member(gid, uid)
+        return cm.status in ("creator", "administrator")
+    except Exception:
+        return False
+
+async def _gt_ai(m, context, q, gid):
+    if not q:
+        return
+    ring = _GT_RING.get(gid, [])
+    sys = (
+        f"تو {BOT_NAME} هستی و داری در گروه «{m.chat.title or ''}» گفت‌وگو می‌کنی. "
+        "پیام‌های اخیر گروه به‌عنوان زمینه داده می‌شود. به زبان کاربر، گرم، دقیق و مفید جواب بده. "
+        "حداکثر ۸ خط مگر توضیح بیشتر خواسته شود. بدون حاشیه و تکرار. کد در بلوک مارک‌داون. "
+        "اگر مطمئن نیستی صادقانه بگو. هرگز لینک یا عدد جعلی نساز."
+    )
+    msgs = [{"role": "system", "content": sys}]
+    msgs += [{"role": "user", "content": f"{n}: {t}"} for n, t in ring[-5:]]
+    msgs.append({"role": "user", "content": q})
+    w = await m.reply_text("🧠 ...")
+    try:
+        out = await ai_raw(msgs, 900)
+        await safe_delete(w)
+        await send_long(m, out)
+    except Exception:
+        await safe_delete(w)
+        try:
+            await m.reply_text("⚠️ الان نمی‌تونم جواب بدم؛ کمی بعد دوباره بپرس.")
+        except Exception:
             pass
+
+async def _gt_gimg(m, context, prompt):
+    w = await m.reply_text("🎨 دارم می‌سازم... (تا ۲ دقیقه)")
+    try:
+        p = await en_prompt(prompt)
+        data = await gen_image(p, 1024, 1024)
+        await safe_delete(w)
+        await m.reply_photo(photo=data, caption=f"🎨 {prompt[:400]}")
+    except Exception:
+        await safe_delete(w)
+        try:
+            await m.reply_text("⚠️ ساخت عکس ناموفق؛ بعداً دوباره.")
+        except Exception:
+            pass
+
+async def _gt_quiz_start(m, context, gid):
+    i = random.randrange(len(QUIZ))
+    q, opts, correct = QUIZ[i]
+    db.setgame(gid, "gq", {"i": i, "done": []})
+    rows = [[(opts[j], f"gq:{gid}:{j}") for j in range(0, 2)],
+            [(opts[j], f"gq:{gid}:{j}") for j in range(2, 4)]]
+    await m.reply_text(f"🧠 کوییز گروه!\n{q}\n⏱ اولین جواب درست = ۱۰ سکه", reply_markup=kb(rows))
+
+async def _gt_quiz_answer(update, context, d):
+    q = update.callback_query
+    try:
+        _, gids, idxs = d.split(":", 2)
+        gid, idx = int(gids), int(idxs)
+    except Exception:
+        await q.answer("خطا", show_alert=True); return
+    g = db.game(gid, "gq")
+    if not g:
+        await q.answer("کوییز تمام شده", show_alert=True); return
+    uid = update.effective_user.id
+    if uid in g["done"]:
+        await q.answer("قبلاً جواب دادی", show_alert=True); return
+    g["done"].append(uid)
+    db.setgame(gid, "gq", g)
+    qq, opts, correct = QUIZ[g["i"]]
+    if idx == correct:
+        db.delgame(gid, "gq")
+        db.x("UPDATE users SET coins=coins+10 WHERE id=?", (uid,))
+        await q.answer("🎉 درست!", show_alert=True)
+        await q.message.reply_text(f"🏆 {update.effective_user.first_name} برد! +10💰\n✅ جواب: {opts[correct]}")
+    else:
+        await q.answer("❌ غلط", show_alert=True)
+        if len(g["done"]) >= 8:
+            db.delgame(gid, "gq")
+            await q.message.reply_text(f"⏹ کوییز تمام شد. جواب: {opts[correct]}")
+
+if "on_group" in globals():
+    _gt_prev = globals()["on_group"]
+else:
+    async def _gt_prev(update, context):
+        return
+
+async def on_group(update, context):
+    m = update.effective_message
+    if not m or m.chat.type not in ("group", "supergroup"):
+        await _gt_prev(update, context); return
+    gid = m.chat.id
+    db.x("INSERT OR IGNORE INTO groups(id,title,added) VALUES(?,?,?)", (gid, m.chat.title or "", now_iso()))
+    usr = update.effective_user
+    uid = usr.id if usr else 0
+    t = (m.text or m.caption or "").strip()
+    if t and not t.startswith("/") and usr and not usr.is_bot:
+        _gt_ring(gid, usr.first_name or "?", t[:200])
+
+    if t.startswith("/"):
+        parts = t.split()
+        cmd = parts[0][1:].split("@")[0].lower()
+        arg = t[len(parts[0]):].strip()
+        if cmd == "talk":
+            if not await _gt_is_admin(context, gid, uid):
+                return
+            val = {"off": 0, "0": 0, "on": 1, "1": 1, "all": 2, "2": 2}.get(arg.lower(), 1)
+            _gt_set(gid, talk=val)
+            await m.reply_text("💬 حالت گفت‌وگو: " + {0: "خاموش 🔇", 1: "فقط وقتی خطابم کنی 🙋", 2: "به همه پیام‌ها 💬"}[val])
+            return
+        if cmd == "ai":
+            await _gt_ai(m, context, arg or None, gid); return
+        if cmd == "gimg":
+            if arg:
+                await _gt_gimg(m, context, arg)
+            else:
+                await m.reply_text("🎨 /gimg توضیح تصویر")
+            return
+        if cmd == "gquiz":
+            await _gt_quiz_start(m, context, gid); return
+        if cmd == "gjoke":
+            await m.reply_text("😂 " + random.choice(JOKES)); return
+        if cmd == "gfact":
+            await m.reply_text("💡 " + random.choice(FACTS)); return
+        if cmd == "gfal":
+            f = random.choice(HAFEZ)
+            await m.reply_text(f"🔮 فال حافظ:\n{f[0]}\n💫 {f[1]}"); return
+        if cmd == "gtop":
+            rows = db.rows("SELECT name,coins v FROM users ORDER BY coins DESC LIMIT 5")
+            await m.reply_text("🏆 ثروتمندترین‌ها:\n" + "\n".join(f"{i+1}. {r['name']} — {r['v']}💰" for i, r in enumerate(rows)))
+            return
+        await _gt_prev(update, context); return
+
+    if not usr or usr.is_bot:
+        await _gt_prev(update, context); return
+    s = _gt_get(gid)
+    mode = int(s.get("talk", 1))
+    if mode == 0 and uid != ADMIN_ID:
+        await _gt_prev(update, context); return
+    q = _gt_addressed(m, context)
+    if q:
+        await _gt_ai(m, context, q, gid); return
+    if mode == 2 and t:
+        await _gt_ai(m, context, t, gid); return
+    await _gt_prev(update, context)
+
+_gt_prev_cb = on_callback
+async def on_callback(update, context):
+    d = update.callback_query.data or ""
+    if d.startswith("gq:"):
+        await _gt_quiz_answer(update, context, d); return
+    await _gt_prev_cb(update, context)
+
+_gt_prev_init = post_init
+async def post_init(app):
+    await _gt_prev_init(app)
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS, on_group), group=-3)
+    logging.info("💬 GROUP TALK PRO active")
 
 if __name__ == "__main__":
     main()
