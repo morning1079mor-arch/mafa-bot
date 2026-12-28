@@ -5241,6 +5241,191 @@ db.c.execute(
 db.c.commit()
 logging.info("🩹 groups schema ok: %s",
              [r[1] for r in db.c.execute("PRAGMA table_info(groups)").fetchall()])
+# ============================================================
+# 🧠 بلوک A — اتصال به مخزن مغز
+# ============================================================
+BRAIN_URL = os.getenv("BRAIN_URL", "")
+BRAIN_PATH = "brain_cache.json"
+BRAIN_REFRESH = 900
 
+def _brain_disk():
+    try:
+        if os.path.exists(BRAIN_PATH):
+            with open(BRAIN_PATH, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {}
+
+BRAIN = _brain_disk()
+
+async def brain_fetch():
+    global BRAIN
+    if not BRAIN_URL:
+        return False
+    try:
+        r = await _http().get(BRAIN_URL, timeout=20, follow_redirects=True)
+        if r.status_code != 200 or len(r.content) > 300000:
+            return False
+        d = r.json()
+        if not isinstance(d, dict):
+            return False
+        BRAIN = d
+        with open(BRAIN_PATH, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        return True
+    except Exception as e:
+        logging.warning("brain: %s", e)
+        return False
+
+def brain_get(k, default=None):
+    v = BRAIN.get(k, default)
+    return default if v is None else v
+
+async def brain_loop(app):
+    while True:
+        await asyncio.sleep(BRAIN_REFRESH)
+        await brain_fetch()
+
+async def cmd_brain(update, context):
+    if not db.is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ فقط ادمین."); return
+    if context.args and context.args[0].lower() == "reload":
+        ok = await brain_fetch()
+        await update.effective_message.reply_text("🧠 " + ("✅ آپدیت شد" if ok else "❌ نشد"))
+        return
+    await update.effective_message.reply_text(
+        f"🧠 Brain\n🔗 مخزن: {'✅ وصل' if BRAIN_URL else '❌ ست نشده'}\n"
+        f"📦 نسخه: {BRAIN.get('version', '—')}\n"
+        f"🔑 بخش‌ها: {', '.join(list(BRAIN.keys())[:8]) or '—'}\n"
+        f"/brain reload")# ============================================================
+# 💬 بلوک B — گفت‌وگو در گروه
+# ============================================================
+try:
+    db.c.execute("CREATE TABLE groups(id INTEGER PRIMARY KEY, title TEXT, s TEXT DEFAULT '{}', added TEXT, active INTEGER DEFAULT 1)")
+    db.c.commit()
+except Exception:
+    pass
+
+_GT_C = {}
+
+def _gt_s(gid):
+    now = time.time()
+    c = _GT_C.get(gid)
+    if c and now - c[0] < 30:
+        return c[1]
+    row = db.one("SELECT s FROM groups WHERE id=?", (gid,))
+    try:
+        d = json.loads(row) if row else {}
+    except Exception:
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    d.setdefault("talk", 1)
+    if len(_GT_C) > 300:
+        _GT_C.clear()
+    _GT_C[gid] = (now, d)
+    return d
+
+def _gt_set(gid, **kw):
+    db.x("INSERT OR IGNORE INTO groups(id,title,added) VALUES(?,?,?)", (gid, "", now_iso()))
+    d = dict(_gt_s(gid)); d.update(kw)
+    db.x("UPDATE groups SET s=? WHERE id=?", (json.dumps(d, ensure_ascii=False), gid))
+    _GT_C.pop(gid, None)
+
+def _gt_addr(m, context):
+    t = (m.text or m.caption or "")
+    if not t:
+        return None
+    rm = m.reply_to_message
+    if rm and rm.from_user and rm.from_user.id == context.bot.id:
+        return t
+    un = (BOT_USERNAME_CACHE or "").lower()
+    if un and ("@" + un) in t.lower():
+        return re.sub(r"@" + re.escape(un), "", t, flags=re.I).strip()
+    mm = re.match(r"^\s*(مافا|mafa|ربات|بات|bot)\b[,:\s]*(.*)$", t, re.I | re.S)
+    if mm:
+        return mm[2].strip() or t
+    return None
+
+async def _gt_ai(m, context, q):
+    if not q:
+        return
+    w = await m.reply_text("🧠 ...")
+    try:
+        sys = (f"تو {BOT_NAME} هستی و در گروه «{m.chat.title or ''}» گفت‌وگو می‌کنی. "
+               "به زبان کاربر، کوتاه و دقیق جواب بده (حداکثر ۸ خط). بدون حاشیه. "
+               "اگر مطمئن نیستی صادقانه بگو.")
+        rules = brain_get("chat_rules", "")
+        if rules:
+            sys += " " + str(rules)
+        out = await ai_raw([{"role": "system", "content": sys},
+                            {"role": "user", "content": q}], 900)
+        await safe_delete(w)
+        await send_long(m, out)
+    except Exception:
+        await safe_delete(w)
+
+async def cmd_talk(update, context):
+    gid = update.effective_chat.id
+    if update.effective_chat.type == "private":
+        await update.effective_message.reply_text("این دستور فقط در گروه کار می‌کند."); return
+    val = {"off": 0, "0": 0, "on": 1, "1": 1, "all": 2, "2": 2}.get(
+        (context.args[0].lower() if context.args else ""), 1)
+    _gt_set(gid, talk=val)
+    await update.effective_message.reply_text(
+        "💬 حالت: " + {0: "خاموش 🔇", 1: "فقط خطاب 🙋", 2: "همه 💬"}[val])
+
+async def on_group_talk(update, context):
+    m = update.effective_message
+    if not m or m.chat.type not in ("group", "supergroup"):
+        return
+    gid = m.chat.id
+    usr = update.effective_user
+    uid = usr.id if usr else 0
+    t = (m.text or m.caption or "").strip()
+    try:
+        db.x("INSERT OR IGNORE INTO groups(id,title,added) VALUES(?,?,?)",
+             (gid, m.chat.title or "", now_iso()))
+    except Exception:
+        pass
+    try:
+        if t.startswith("/"):
+            cmd = t[1:].split("@")[0].split()[0].lower()
+            arg = t[len(t.split()[0]):].strip()
+            if cmd == "talk":
+                val = {"off":0,"0":0,"on":1,"1":1,"all":2,"2":2}.get(arg.lower(), 1)
+                _gt_set(gid, talk=val)
+                await m.reply_text("💬 حالت: " + {0:"خاموش 🔇",1:"فقط خطاب 🙋",2:"همه 💬"}[val])
+                return
+            if cmd == "ai":
+                if arg:
+                    await _gt_ai(m, context, arg)
+                else:
+                    await m.reply_text("🧠 /ai سؤال")
+                return
+            return
+        if not usr or usr.is_bot:
+            return
+        mode = int(_gt_s(gid).get("talk", 1))
+        q = _gt_addr(m, context)
+        if q:
+            await _gt_ai(m, context, q); return
+        if mode == 2 and t:
+            await _gt_ai(m, context, t); return
+    except Exception:
+        pass
+
+_brain_prev_init = post_init
+async def post_init(app):
+    await _brain_prev_init(app)
+    await brain_fetch()
+    app.bot_data["brain_task"] = app.create_task(brain_loop(app))
+    app.add_handler(CommandHandler("brain", cmd_brain))
+    app.add_handler(CommandHandler("talk", cmd_talk))
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS, on_group_talk), group=-10)
+    logging.info("🧠 BRAIN + 💬 GROUP active")
 if __name__ == "__main__":
     main()
