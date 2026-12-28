@@ -8,3 +8,4 @@ COPY . .
 ENV PORT=8080
 EXPOSE 8080
 CMD ["python", "bot.py"]
+ENV BRAIN_URL=https://raw.githubusercontent.com/morning1079mor-arch/mafa-bot-Dita-/main/brain.json
