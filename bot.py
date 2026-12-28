@@ -4566,7 +4566,246 @@ def main():
     app.run_polling(
         allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY, Update.MY_CHAT_MEMBER],
         drop_pending_updates=True,
-    )
+    )# ============================================================
+# 💬 BLOCK H — GROUP/CHANNEL TALK + EDITABLE HELP
+# ============================================================
+db.c.executescript("""
+CREATE TABLE IF NOT EXISTS groups(id INTEGER PRIMARY KEY, title TEXT, s TEXT DEFAULT '{}', added TEXT, active INTEGER DEFAULT 1);
+""")
+db.commit()
+
+_HT_CACHE = {}
+
+def _hg_get(gid):
+    now = time.time()
+    c = _HT_CACHE.get(gid)
+    if c and now - c[0] < 30:
+        return c[1]
+    row = db.one("SELECT s FROM groups WHERE id=?", (gid,))
+    try:
+        d = json.loads(row) if row else {}
+    except Exception:
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    if len(_HT_CACHE) > 300:
+        _HT_CACHE.clear()
+    _HT_CACHE[gid] = (now, d)
+    return d
+
+def _hg_set(gid, **kw):
+    db.x("INSERT OR IGNORE INTO groups(id,title,added) VALUES(?,?,?)", (gid, "", now_iso()))
+    d = dict(_hg_get(gid))
+    d.update(kw)
+    db.x("UPDATE groups SET s=? WHERE id=?", (json.dumps(d, ensure_ascii=False), gid))
+    _HT_CACHE.pop(gid, None)
+
+# ---------------- راهنمای قابل‌ویرایش ----------------
+async def cmd_help(update, context):
+    txt = db.kv("help", "")
+    if not txt.strip():
+        if db.is_admin(update.effective_user.id):
+            await update.effective_message.reply_text(
+                "📖 راهنما خالی است.\nبا /sethelp بنویسش (یا - برای خالی).")
+        return
+    await send_long(update.effective_message, txt, back_kb())
+
+async def cmd_sethelp(update, context):
+    if not db.is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ فقط ادمین."); return
+    m = update.effective_message
+    a = _args(context)
+    if a is None and m.reply_to_message:
+        a = m.reply_to_message.text or m.reply_to_message.caption
+    if a is None:
+        set_mode(context, "a_help")
+        await m.reply_text("📖 متن راهنما را بفرست (چند خطی هم می‌شه).\nبرای خالی شدن فقط بفرست: -",
+                           reply_markup=back_kb())
+        return
+    db.setkv("help", "" if a.strip() == "-" else a)
+    await m.reply_text("✅ راهنما خالی شد." if a.strip() == "-" else "✅ راهنما ذخیره شد.")
+
+# ---------------- کانال ----------------
+async def cmd_channel(update, context):
+    if not db.is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ فقط ادمین."); return
+    a = _args(context)
+    if not a:
+        await update.effective_message.reply_text(
+            f"📢 کانال پست: {db.kv('post_channel') or '—'}\n/channel @آیدی   (یا - برای خاموش)")
+        return
+    db.setkv("post_channel", "" if a.strip() == "-" else a.strip())
+    await update.effective_message.reply_text("✅ ثبت شد. ربات باید ادمین کانال باشد.")
+
+async def _h_send_channel(update, context, text):
+    ch = db.kv("post_channel")
+    if not ch:
+        await update.effective_message.reply_text("📢 اول /channel @آیدی را ست کن."); return
+    try:
+        await context.bot.send_message(ch, text, link_preview_options=LP_OFF)
+        await update.effective_message.reply_text("✅ در کانال منتشر شد.")
+    except Exception as e:
+        await update.effective_message.reply_text(f"⚠️ نشد: {str(e)[:120]}\nربات باید ادمین کانال باشد.")
+
+async def cmd_post(update, context):
+    if not db.is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ فقط ادمین."); return
+    m = update.effective_message
+    a = _args(context)
+    if a is None and m.reply_to_message:
+        a = m.reply_to_message.text or m.reply_to_message.caption
+    if a is None:
+        set_mode(context, "h_post")
+        await m.reply_text("📢 متن پست را بفرست:", reply_markup=back_kb()); return
+    await _h_send_channel(update, context, a)
+
+async def cmd_postai(update, context):
+    if not db.is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ فقط ادمین."); return
+    a = _args(context)
+    if not a:
+        await update.effective_message.reply_text("🧠 /postai موضوع پست"); return
+    w = await update.effective_message.reply_text("🧠 در حال نوشتن پست...")
+    try:
+        out = await ai_raw([
+            {"role": "system", "content": f"تو {BOT_NAME} هستی. یک پست کانال فارسی جذاب، کوتاه و حرفه‌ای بنویس؛ ایموجی مناسب، بدون حاشیه، حداکثر ۸ خط."},
+            {"role": "user", "content": a}], 700)
+        await safe_delete(w)
+        await _h_send_channel(update, context, out)
+    except Exception:
+        await safe_delete(w)
+        await update.effective_message.reply_text("⚠️ نوشته نشد؛ بعداً دوباره.")
+
+# ---------------- گفت‌وگو در گروه ----------------
+_H_NAME_RE = re.compile(r"^\s*(مافا|mafa|ربات|بات|bot)\b[,:\s]*", re.I)
+
+def _h_addressed(m, context):
+    t = (m.text or m.caption or "")
+    if not t:
+        return None
+    rm = m.reply_to_message
+    if rm and rm.from_user and rm.from_user.id == context.bot.id:
+        return t
+    un = (BOT_USERNAME_CACHE or "").lower()
+    if un and ("@" + un) in t.lower():
+        return re.sub(r"@" + re.escape(un), "", t, flags=re.I).strip()
+    mm = _H_NAME_RE.match(t)
+    if mm:
+        return t[mm.end():].strip()
+    return None
+
+async def _h_answer(m, context, q):
+    if not q:
+        return
+    w = await m.reply_text("🧠 ...")
+    try:
+        sys = (f"تو {BOT_NAME} هستی و در گروه «{m.chat.title or ''}» گفت‌وگو می‌کنی. "
+               "به زبان کاربر، کوتاه، دقیق و مفید جواب بده (حداکثر ۶ خط مگر توضیح بیشتر خواسته شود). "
+               "بدون حاشیه و تکرار. اگر مطمئن نیستی صادقانه بگو.")
+        out = await ai_raw([{"role": "system", "content": sys},
+                            {"role": "user", "content": q}], 900)
+        await safe_delete(w)
+        await send_long(m, out)
+    except Exception as e:
+        await safe_delete(w)
+        db.log(0, "error", f"gtalk: {e}")
+        try:
+            await m.reply_text("⚠️ الان نتونستم جواب بدم؛ کمی بعد دوباره بپرس.")
+        except Exception:
+            pass
+
+if "on_group" in globals():
+    _h_prev_group = globals()["on_group"]
+else:
+    async def _h_prev_group(update, context):
+        return
+
+async def on_group(update, context):
+    m = update.effective_message
+    if not m or m.chat.type not in ("group", "supergroup"):
+        await _h_prev_group(update, context); return
+    gid = m.chat.id
+    db.x("INSERT OR IGNORE INTO groups(id,title,added) VALUES(?,?,?)", (gid, m.chat.title or "", now_iso()))
+    usr = update.effective_user
+    uid = usr.id if usr else 0
+    t = (m.text or m.caption or "").strip()
+
+    if t.startswith("/"):
+        parts = t.split()
+        cmd = parts[0][1:].split("@")[0].lower()
+        arg = t[len(parts[0]):].strip()
+        if cmd == "talk":
+            ok = uid == ADMIN_ID
+            if not ok:
+                try:
+                    cm = await context.bot.get_chat_member(gid, uid)
+                    ok = cm.status in ("creator", "administrator")
+                except Exception:
+                    ok = False
+            if not ok:
+                return
+            val = 1 if arg.lower() in ("on", "روشن", "1") else 0
+            _hg_set(gid, talk=val)
+            await m.reply_text("💬 گفت‌وگوی گروه: " + ("روشن ✅" if val else "خاموش 🔇"))
+            return
+        if cmd == "help":
+            txt = db.kv("help", "")
+            if txt.strip():
+                await send_long(m, txt)
+            return
+        if cmd == "ai":
+            if not arg:
+                await m.reply_text("🧠 /ai سؤال"); return
+            await _h_answer(m, context, arg); return
+        await _h_prev_group(update, context); return
+
+    if not usr or usr.is_bot:
+        await _h_prev_group(update, context); return
+    if not _hg_get(gid).get("talk", 1) and uid != ADMIN_ID:
+        await _h_prev_group(update, context); return
+    q = _h_addressed(m, context)
+    if q:
+        await _h_answer(m, context, q); return
+    await _h_prev_group(update, context)
+
+# ---------------- روترها ----------------
+_h_prev_mode = handle_mode_text
+async def handle_mode_text(update, context, mode, text):
+    if mode == "a_help":
+        clear_mode(context)
+        if db.is_admin(update.effective_user.id):
+            db.setkv("help", "" if text.strip() == "-" else text)
+            await update.effective_message.reply_text("✅ ذخیره شد.", reply_markup=main_kb(update.effective_user.id))
+        return True
+    if mode == "h_post":
+        clear_mode(context)
+        if db.is_admin(update.effective_user.id):
+            await _h_send_channel(update, context, text)
+        return True
+    return await _h_prev_mode(update, context, mode, text)
+
+_h_prev_cb = on_callback
+async def on_callback(update, context):
+    d = update.callback_query.data or ""
+    if d == "m:help":
+        q = update.callback_query
+        try:
+            await q.answer()
+        except Exception:
+            pass
+        txt = db.kv("help", "")
+        if txt.strip():
+            await send_long(q.message, txt, back_kb())
+        elif db.is_admin(update.effective_user.id):
+            await safe_edit(q, "📖 راهنما خالی است.\n/sethelp", back_kb())
+        return
+    await _h_prev_cb(update, context)
+
+_h_prev_init = post_init
+async def post_init(app):
+    await _h_prev_init(app)
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS, on_group), group=-2)
+    logging.info("💬 group talk + editable help active")
 
 if __name__ == "__main__":
     main()
